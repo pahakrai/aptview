@@ -3,7 +3,7 @@ import { Job } from 'bullmq';
 import { ConfigService } from '@nestjs/config';
 import { query } from '@anthropic-ai/claude-agent-sdk';
 import { db } from '../../database/client';
-import { aiAudits, scopeViolations, codeGuidelines } from '../../database/schema';
+import { codeGuidelines } from '../../database/schema';
 import { eq } from 'drizzle-orm';
 import {
   AuditRequest,
@@ -14,6 +14,8 @@ import {
 import { SandboxService } from './sandbox.service';
 import { formatChangedFilesForPrompt } from './diff-parser';
 import { callDeepSeekChat } from './llm-deepseek';
+import { clampScore, parseComplianceJson, scoreGuidelines } from './compliance';
+import { persistAudit } from './audit-persistence';
 import { ExperimentsService, ResolvedArm } from '../experiments/experiments.service';
 import { PromotionsService } from '../experiments/promotions.service';
 import { FlowRunnerService } from '../flow-runner/flow-runner.service';
@@ -160,9 +162,8 @@ export class AuditProcessor extends WorkerHost {
 
     const durationMs = Date.now() - start;
 
-    const [audit] = await db
-      .insert(aiAudits)
-      .values({
+    const audit = await persistAudit(
+      {
         organizationId,
         repositoryId,
         prNumber,
@@ -179,25 +180,21 @@ export class AuditProcessor extends WorkerHost {
         actualLoc: outcome.actualLoc,
         estimatedLoc: outcome.estimatedLoc,
         auditDurationMs: durationMs,
-        completedAt: new Date(),
-      })
-      .returning();
-
-    if (outcome.scopeCreepDetected) {
-      await db.insert(scopeViolations).values({
-        auditId: audit.id,
-        filePath: 'N/A (flow runner)',
-        violationType: 'loc_explosion',
-        description:
-          'Flow runner detected scope creep. Actual LOC (' +
-          outcome.actualLoc +
-          ') vs estimated (' +
-          outcome.estimatedLoc +
-          ').',
-        actualLoc: outcome.actualLoc,
-        expectedLoc: outcome.estimatedLoc,
-      });
-    }
+      },
+      outcome.scopeCreepDetected
+        ? {
+            filePath: 'N/A (flow runner)',
+            description:
+              'Flow runner detected scope creep. Actual LOC (' +
+              outcome.actualLoc +
+              ') vs estimated (' +
+              outcome.estimatedLoc +
+              ').',
+            actualLoc: outcome.actualLoc,
+            expectedLoc: outcome.estimatedLoc,
+          }
+        : null,
+    );
 
     // Flywheel: record this promoted-flow review so its live HITL acceptance
     // keeps accumulating after promotion.
@@ -355,14 +352,13 @@ export class AuditProcessor extends WorkerHost {
     const estimatedLoc = sv?.estimatedLoc ?? 150;
 
     // Scores from AI — validated to 0–100 range
-    const complianceScore = this.clampScore(sv?.complianceScore ?? null);
-    const efficiencyScore = this.clampScore(sv?.efficiencyScore ?? null);
-    const coverageScore = this.clampScore(sv?.coverageScore ?? null);
+    const complianceScore = clampScore(sv?.complianceScore ?? null);
+    const efficiencyScore = clampScore(sv?.efficiencyScore ?? null);
+    const coverageScore = clampScore(sv?.coverageScore ?? null);
 
     // Persist audit record
-    const [audit] = await db
-      .insert(aiAudits)
-      .values({
+    const audit = await persistAudit(
+      {
         organizationId,
         repositoryId,
         prNumber,
@@ -379,22 +375,18 @@ export class AuditProcessor extends WorkerHost {
         actualLoc,
         estimatedLoc,
         auditDurationMs: durationMs,
-        completedAt: new Date(),
-      })
-      .returning();
-
-    // Insert scope violations if detected
-    if (scopeCreepDetected) {
-      await db.insert(scopeViolations).values({
-        auditId: audit.id,
-        filePath: sv?.scopeFile ?? 'N/A',
-        violationType: 'loc_explosion',
-        description: sv?.scopeDescription ??
-          `AI analysis detected scope creep. Actual LOC (${actualLoc}) vs estimated (${estimatedLoc}).`,
-        actualLoc,
-        expectedLoc: estimatedLoc,
-      });
-    }
+      },
+      scopeCreepDetected
+        ? {
+            filePath: sv?.scopeFile ?? 'N/A',
+            description:
+              sv?.scopeDescription ??
+              `AI analysis detected scope creep. Actual LOC (${actualLoc}) vs estimated (${estimatedLoc}).`,
+            actualLoc,
+            expectedLoc: estimatedLoc,
+          }
+        : null,
+    );
 
     console.log(
       `Sandbox audit ${audit.id}: ${verdict}, ${totalViolations}v, scores c=${complianceScore} e=${efficiencyScore} cov=${coverageScore}, ${durationMs}ms`,
@@ -490,14 +482,10 @@ export class AuditProcessor extends WorkerHost {
     // -----------------------------------------------------------------------
 
     // Compliance: % of active guidelines that passed (no violation detected)
-    const complianceScore =
-      activeGuidelines.length > 0
-        ? Math.round(
-            ((activeGuidelines.length - violatedGuidelineNames.size) /
-              activeGuidelines.length) *
-              100,
-          )
-        : null;
+    const complianceScore = scoreGuidelines(
+      activeGuidelines.length,
+      violatedGuidelineNames.size,
+    );
 
     // Efficiency: penalizes over-engineering (actualLoc >> estimatedLoc)
     const efficiencyScore =
@@ -513,9 +501,8 @@ export class AuditProcessor extends WorkerHost {
     const durationMs = Date.now() - startTime;
 
     // Persist
-    const [audit] = await db
-      .insert(aiAudits)
-      .values({
+    const audit = await persistAudit(
+      {
         organizationId,
         repositoryId,
         prNumber,
@@ -532,20 +519,16 @@ export class AuditProcessor extends WorkerHost {
         actualLoc,
         estimatedLoc,
         auditDurationMs: durationMs,
-        completedAt: new Date(),
-      })
-      .returning();
-
-    if (scopeCreepDetected) {
-      await db.insert(scopeViolations).values({
-        auditId: audit.id,
-        filePath: 'N/A (scope creep by LOC)',
-        violationType: 'loc_explosion',
-        description: `Actual LOC (${actualLoc}) exceeded estimated (${estimatedLoc}) by >2x. Scope creep detected.`,
-        actualLoc,
-        expectedLoc: estimatedLoc,
-      });
-    }
+      },
+      scopeCreepDetected
+        ? {
+            filePath: 'N/A (scope creep by LOC)',
+            description: `Actual LOC (${actualLoc}) exceeded estimated (${estimatedLoc}) by >2x. Scope creep detected.`,
+            actualLoc,
+            expectedLoc: estimatedLoc,
+          }
+        : null,
+    );
 
     console.log(
       `Audit ${audit.id}: ${verdict}, ${totalViolations}v, scores c=${complianceScore} e=${efficiencyScore}, ${durationMs}ms`,
@@ -642,7 +625,7 @@ export class AuditProcessor extends WorkerHost {
 
     // Combine accumulated text and parse JSON
     const rawText = sdkResult.content.map((c) => c.text).join('\n');
-    const sd = this.parseAgentJson(rawText) as SandboxOutput | null;
+    const sd = parseComplianceJson<SandboxOutput>(rawText);
 
     const durationMs = Date.now() - startTime;
 
@@ -654,14 +637,13 @@ export class AuditProcessor extends WorkerHost {
     const scopeCreepDetected = sd?.scopeCreepDetected ?? false;
     const actualLoc = sd?.actualLoc ?? 0;
     const estimatedLoc = sd?.estimatedLoc ?? 150;
-    const complianceScore = this.clampScore(sd?.complianceScore ?? null);
-    const efficiencyScore = this.clampScore(sd?.efficiencyScore ?? null);
-    const coverageScore = this.clampScore(sd?.coverageScore ?? null);
+    const complianceScore = clampScore(sd?.complianceScore ?? null);
+    const efficiencyScore = clampScore(sd?.efficiencyScore ?? null);
+    const coverageScore = clampScore(sd?.coverageScore ?? null);
 
     // Persist
-    const [audit] = await db
-      .insert(aiAudits)
-      .values({
+    const audit = await persistAudit(
+      {
         organizationId,
         repositoryId,
         prNumber,
@@ -678,21 +660,18 @@ export class AuditProcessor extends WorkerHost {
         actualLoc,
         estimatedLoc,
         auditDurationMs: durationMs,
-        completedAt: new Date(),
-      })
-      .returning();
-
-    if (scopeCreepDetected) {
-      await db.insert(scopeViolations).values({
-        auditId: audit.id,
-        filePath: sd?.scopeFile ?? 'N/A',
-        violationType: 'loc_explosion',
-        description: sd?.scopeDescription ??
-          `SDK analysis detected scope creep. Actual LOC (${actualLoc}) vs estimated (${estimatedLoc}).`,
-        actualLoc,
-        expectedLoc: estimatedLoc,
-      });
-    }
+      },
+      scopeCreepDetected
+        ? {
+            filePath: sd?.scopeFile ?? 'N/A',
+            description:
+              sd?.scopeDescription ??
+              `SDK analysis detected scope creep. Actual LOC (${actualLoc}) vs estimated (${estimatedLoc}).`,
+            actualLoc,
+            expectedLoc: estimatedLoc,
+          }
+        : null,
+    );
 
     console.log(
       `SDK audit ${audit.id}: ${verdict}, ${totalViolations}v, scores c=${complianceScore} e=${efficiencyScore} cov=${coverageScore}, ${durationMs}ms`,
@@ -762,7 +741,7 @@ export class AuditProcessor extends WorkerHost {
       userPrompt,
     });
 
-    const sd = this.parseAgentJson(content) as SandboxOutput | null;
+    const sd = parseComplianceJson<SandboxOutput>(content);
     const parseOk = sd !== null;
     const durationMs = Date.now() - startTime;
 
@@ -774,14 +753,13 @@ export class AuditProcessor extends WorkerHost {
     const scopeCreepDetected = sd?.scopeCreepDetected ?? false;
     const actualLoc = sd?.actualLoc ?? 0;
     const estimatedLoc = sd?.estimatedLoc ?? 150;
-    const complianceScore = this.clampScore(sd?.complianceScore ?? null);
-    const efficiencyScore = this.clampScore(sd?.efficiencyScore ?? null);
-    const coverageScore = this.clampScore(sd?.coverageScore ?? null);
+    const complianceScore = clampScore(sd?.complianceScore ?? null);
+    const efficiencyScore = clampScore(sd?.efficiencyScore ?? null);
+    const coverageScore = clampScore(sd?.coverageScore ?? null);
 
     // Persist
-    const [audit] = await db
-      .insert(aiAudits)
-      .values({
+    const audit = await persistAudit(
+      {
         organizationId,
         repositoryId,
         prNumber,
@@ -798,22 +776,18 @@ export class AuditProcessor extends WorkerHost {
         actualLoc,
         estimatedLoc,
         auditDurationMs: durationMs,
-        completedAt: new Date(),
-      })
-      .returning();
-
-    if (scopeCreepDetected) {
-      await db.insert(scopeViolations).values({
-        auditId: audit.id,
-        filePath: sd?.scopeFile ?? 'N/A',
-        violationType: 'loc_explosion',
-        description:
-          sd?.scopeDescription ??
-          `AI analysis detected scope creep. Actual LOC (${actualLoc}) vs estimated (${estimatedLoc}).`,
-        actualLoc,
-        expectedLoc: estimatedLoc,
-      });
-    }
+      },
+      scopeCreepDetected
+        ? {
+            filePath: sd?.scopeFile ?? 'N/A',
+            description:
+              sd?.scopeDescription ??
+              `AI analysis detected scope creep. Actual LOC (${actualLoc}) vs estimated (${estimatedLoc}).`,
+            actualLoc,
+            expectedLoc: estimatedLoc,
+          }
+        : null,
+    );
 
     console.log(
       `DeepSeek audit ${audit.id}: ${verdict}, ${totalViolations}v, scores c=${complianceScore} e=${efficiencyScore} cov=${coverageScore}, ${durationMs}ms`,
@@ -945,32 +919,6 @@ export class AuditProcessor extends WorkerHost {
   // =========================================================================
   // Helpers
   // =========================================================================
-
-  /** Clamp a score to 0–100, return null if invalid. */
-  private clampScore(value: number | null | undefined): number | null {
-    if (value === null || value === undefined || isNaN(value)) return null;
-    return Math.max(0, Math.min(100, Math.round(value)));
-  }
-
-  /**
-   * Extract a JSON object from agent output. The SDK may wrap JSON in
-   * markdown fences or include explanatory text before/after.
-   */
-  private parseAgentJson(raw: string): unknown {
-    // Try to find a JSON block in markdown fences first
-    const fenceMatch = raw.match(/```(?:json)?\s*\n?([\s\S]*?)```/);
-    const candidate = fenceMatch ? fenceMatch[1] : raw;
-
-    // Find the outermost JSON object
-    const jsonMatch = candidate.match(/\{[\s\S]*\}/);
-    if (!jsonMatch) return null;
-
-    try {
-      return JSON.parse(jsonMatch[0]);
-    } catch {
-      return null;
-    }
-  }
 }
 
 /** Shape of the JSON output expected from CodeWhale sandbox. */

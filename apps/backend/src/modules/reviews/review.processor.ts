@@ -9,8 +9,8 @@ import { ReviewsService } from './reviews.service';
  * ReviewProcessor — BullMQ worker for the HITL review pipeline.
  *
  * Each review runs through up to four BullMQ job types:
- *   1. "review-analyze"  — runs fetchDiff → generateReview, pauses at humanGate
- *   2. "review-revise"    — human provides feedback, graph loops back to generateReview
+ *   1. "review-analyze"  — runs fetchDiff → reviewAgent, pauses at humanGate
+ *   2. "review-revise"    — human provides feedback, graph loops back to reviewAgent
  *   3. "review-post"      — human approves code review, posts to GitHub,
  *                           optionally starts Phase 2 (test generation)
  *   4. "test-post"        — human approves generated tests, posts to GitHub
@@ -73,7 +73,7 @@ export class ReviewProcessor extends WorkerHost {
   }
 
   /**
-   * Job 1: Run fetchDiff → generateReview, pause at humanGate.
+   * Job 1: Run fetchDiff → reviewAgent, pause at humanGate.
    */
   private async processAnalyzeJob(job: Job<ReviewJobData>): Promise<{ threadId: string; status: string }> {
     const data = job.data;
@@ -179,7 +179,7 @@ export class ReviewProcessor extends WorkerHost {
    *
    * - Posts the code review to GitHub (with optional human notes).
    * - If generateTests is true: updates checkpoint with test flags, resumes
-   *   the graph through Phase 2 (generateTests → reviewTests → testHumanGate ✋).
+   *   the graph through Phase 2 (testGenAgent → reviewTests → testHumanGate ✋).
    * - Saves the test review as pending if Phase 2 runs.
    */
   private async processPostJob(job: Job<PostJobData>): Promise<{ threadId: string; status: string }> {
@@ -229,7 +229,7 @@ export class ReviewProcessor extends WorkerHost {
         testTypes: testTypes!,
       });
 
-      // Resume: postToGitHub → afterPostToGitHub → generateTests → reviewTests → testHumanGate ✋
+      // Resume: postToGitHub → afterPostToGitHub → testGenAgent → reviewTests → testHumanGate ✋
       const testResult = await graph.invoke(null, config);
 
       // Save pending test review for Phase 2 HITL

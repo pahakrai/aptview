@@ -2,12 +2,17 @@ import { StateGraph, END, MemorySaver } from '@langchain/langgraph';
 import { BaseMessage, AIMessage, ToolMessage } from '@langchain/core/messages';
 import { Annotation } from '@langchain/langgraph';
 import type { UnifiedToolbox } from './toolbox';
+import { callDeepSeekStreaming } from '../audits/llm-deepseek';
 
 /**
  * LogAnalysisState — state flowing through the LangGraph pipeline.
  *
- * Single-node graph: analyzeLogs ⇄ (tool loop) → END.
- * Tools come from the UnifiedToolbox (core + local skills + optional MCP).
+ * Single-node graph: logAnalysisAgent ⇄ (tool loop) → END.
+ *
+ * logAnalysisAgent is the one agentic (ReAct) node: it calls toolbox/MCP
+ * tools, observes the results, and loops back on itself until it emits the
+ * final diagnostic report. Tools come from the UnifiedToolbox
+ * (core + local skills + optional MCP).
  */
 
 export const LogAnalysisState = Annotation.Root({
@@ -100,127 +105,10 @@ const SYSTEM_PROMPT = [
 ].join('\n');
 
 // ============================================================================
-// DeepSeek API call with SSE streaming
+// Node: logAnalysisAgent (agentic — ReAct tool loop)
 // ============================================================================
 
-/**
- * Call DeepSeek API with streaming enabled.
- * Emits each content delta via onTokenCallback for live UI updates.
- *
- * Returns the complete message object (content + optional tool_calls).
- * During streaming, tool_calls are only available at the end of the stream.
- */
-async function callDeepSeekStreaming(
-  apiMessages: Array<Record<string, unknown>>,
-  tools: Array<Record<string, unknown>>,
-): Promise<{ content: string; tool_calls?: Array<Record<string, unknown>> }> {
-  const apiKey = deepseekApiKey || process.env.DEEPSEEK_API_KEY || '';
-
-  const response = await fetch('https://api.deepseek.com/v1/chat/completions', {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${apiKey}`,
-    },
-    body: JSON.stringify({
-      model: 'deepseek-chat',
-      messages: apiMessages,
-      tools,
-      temperature: 0.3,
-      max_tokens: 4096,
-      stream: true,
-    }),
-    signal: abortSignal,   // fetch natively aborts the TCP connection on cancel
-  });
-
-  if (!response.ok) {
-    const err = await response.text();
-    throw new Error(`DeepSeek API error ${response.status}: ${err}`);
-  }
-
-  const reader = response.body?.getReader();
-  if (!reader) throw new Error('No response body');
-
-  const decoder = new TextDecoder();
-  let fullContent = '';
-  let toolCalls: Array<Record<string, unknown>> = [];
-  const toolCallAccumulator = new Map<number, { id: string; name: string; arguments: string }>();
-
-  while (true) {
-    // Check for cancellation before each chunk read
-    if (abortSignal?.aborted) {
-      reader.cancel();
-      throw new DOMException('Analysis cancelled by user', 'AbortError');
-    }
-
-    const { done, value } = await reader.read();
-    if (done) break;
-
-    const chunk = decoder.decode(value, { stream: true });
-    const lines = chunk.split('\n');
-
-    for (const line of lines) {
-      if (!line.startsWith('data: ')) continue;
-      const data = line.slice(6).trim();
-      if (data === '[DONE]') continue;
-
-      try {
-        const parsed = JSON.parse(data);
-        const delta = parsed.choices?.[0]?.delta;
-        if (!delta) continue;
-
-        // Content delta — emit via callback for live streaming
-        if (delta.content) {
-          fullContent += delta.content;
-          if (onTokenCallback) onTokenCallback(delta.content);
-        }
-
-        // Tool call deltas — accumulate across chunks
-        if (delta.tool_calls) {
-          for (const tc of delta.tool_calls) {
-            const idx = tc.index ?? 0;
-            if (!toolCallAccumulator.has(idx)) {
-              toolCallAccumulator.set(idx, {
-                id: tc.id || '',
-                name: '',
-                arguments: '',
-              });
-            }
-            const entry = toolCallAccumulator.get(idx)!;
-            if (tc.id) entry.id = tc.id;
-            if (tc.function?.name) entry.name += tc.function.name;
-            if (tc.function?.arguments) entry.arguments += tc.function.arguments;
-          }
-        }
-      } catch {
-        // Skip unparseable SSE lines
-      }
-    }
-  }
-
-  // Convert accumulated tool calls to the API response format
-  if (toolCallAccumulator.size > 0) {
-    toolCalls = [...toolCallAccumulator.values()].map((tc) => ({
-      id: tc.id,
-      type: 'function',
-      function: {
-        name: tc.name,
-        arguments: tc.arguments,
-      },
-    }));
-  }
-
-  return {
-    content: fullContent,
-    tool_calls: toolCalls.length > 0 ? toolCalls : undefined,
-  };
-}
-
-// ============================================================================
-// Node: analyzeLogs
-// ============================================================================
-
-async function analyzeLogsNode(
+async function logAnalysisAgentNode(
   state: LogAnalysisStateType,
 ): Promise<Partial<LogAnalysisStateType>> {
   // Check for cancellation at node entry (covers between-graph-step gaps)
@@ -235,7 +123,7 @@ async function analyzeLogsNode(
 
   const logChars = state.logContent.length;
   console.log(
-    `[LogAnalyzer] analyzeLogs: turn ${state.toolCallCount + 1}, ${logChars} chars, ` +
+    `[LogAnalyzer] logAnalysisAgent: turn ${state.toolCallCount + 1}, ${logChars} chars, ` +
     `${toolboxInstance?.toolLayers.size || 0} tools available`,
   );
 
@@ -288,25 +176,32 @@ async function analyzeLogsNode(
   const tools = toolboxInstance?.toolDefinitions || [];
 
   try {
-    const { content, tool_calls } = await callDeepSeekStreaming(apiMessages, tools);
+    const { content, toolCalls } = await callDeepSeekStreaming({
+      apiKey: deepseekApiKey || process.env.DEEPSEEK_API_KEY || '',
+      model: 'deepseek-chat',
+      temperature: 0.3,
+      maxTokens: 4096,
+      messages: apiMessages,
+      tools,
+      signal: abortSignal,
+      onToken: onTokenCallback ?? undefined,
+    });
 
     // -----------------------------------------------------------------------
     // Tool call? → dispatch to toolbox router, accumulate, loop back
     // -----------------------------------------------------------------------
-    if (tool_calls && tool_calls.length > 0 && state.toolCallCount < 15) {
-      const toolNames = tool_calls.map(
-        (t: Record<string, unknown>) => (t.function as Record<string, string>).name,
-      );
+    if (toolCalls.length > 0 && state.toolCallCount < 15) {
+      const toolNames = toolCalls.map((t) => t.function.name);
       console.log(
         `[LogAnalyzer] Tool calls (turn ${state.toolCallCount + 1}): ${toolNames.join(', ')}`,
       );
 
       const assistantMsg = new AIMessage({ content: content || '' });
-      (assistantMsg as Record<string, unknown>).tool_calls = tool_calls;
+      (assistantMsg as Record<string, unknown>).tool_calls = toolCalls;
 
       const newMessages: BaseMessage[] = [assistantMsg];
 
-      for (const tc of tool_calls) {
+      for (const tc of toolCalls) {
         // Check for cancellation before each tool execution
         if (abortSignal?.aborted) {
           console.log('[LogAnalyzer] Cancelled during tool execution');
@@ -317,24 +212,24 @@ async function analyzeLogsNode(
           };
         }
 
-        const args = JSON.parse((tc.function as Record<string, string>).arguments || '{}');
+        const args = JSON.parse(tc.function.arguments || '{}');
 
         let result: string;
         if (toolboxInstance) {
           result = await toolboxInstance.executeTool(
-            (tc.function as Record<string, string>).name,
+            tc.function.name,
             args,
             state.logContent,
           );
         } else {
-          result = `Toolbox not initialized. Cannot execute tool: ${(tc.function as Record<string, string>).name}`;
+          result = `Toolbox not initialized. Cannot execute tool: ${tc.function.name}`;
         }
 
         newMessages.push(
           new ToolMessage({
             content: result,
-            tool_call_id: tc.id as string,
-            name: (tc.function as Record<string, string>).name,
+            tool_call_id: tc.id,
+            name: tc.function.name,
           }),
         );
       }
@@ -381,8 +276,8 @@ async function analyzeLogsNode(
 // Routing
 // ============================================================================
 
-function afterAnalyzeLogs(state: LogAnalysisStateType): string {
-  if (state.status === 'analyzing') return 'analyzeLogs';
+function afterLogAnalysisAgent(state: LogAnalysisStateType): string {
+  if (state.status === 'analyzing') return 'logAnalysisAgent';
   return END;
 }
 
@@ -394,10 +289,10 @@ const checkpointer = new MemorySaver();
 
 export function buildLogAnalyzerGraph() {
   const graph = new StateGraph(LogAnalysisState)
-    .addNode('analyzeLogs', analyzeLogsNode)
-    .addEdge('__start__', 'analyzeLogs')
-    .addConditionalEdges('analyzeLogs', afterAnalyzeLogs, {
-      analyzeLogs: 'analyzeLogs',
+    .addNode('logAnalysisAgent', logAnalysisAgentNode)
+    .addEdge('__start__', 'logAnalysisAgent')
+    .addConditionalEdges('logAnalysisAgent', afterLogAnalysisAgent, {
+      logAnalysisAgent: 'logAnalysisAgent',
       [END]: END,
     });
 

@@ -14,6 +14,7 @@ import {
   callDeepSeekWithTools,
   type DeepSeekMessage,
 } from '../audits/llm-deepseek';
+import { clampScore, toVerdict, parseComplianceJson } from '../audits/compliance';
 import { McpBridge, type McpServerConfig } from '../log-analyzer/mcp-bridge';
 import {
   executeFlowGraph,
@@ -82,31 +83,6 @@ const PLANNER_SYSTEM =
   'You are a code reviewer for an automated governance platform. ' +
   'Use the available tools to explore the diff and guidelines, then produce the final review JSON. ' +
   'The final assistant message must be ONLY the JSON object (no fences).';
-
-function clampScore(v: number | null | undefined): number | null {
-  if (v === null || v === undefined || isNaN(v)) return null;
-  return Math.max(0, Math.min(100, Math.round(v)));
-}
-
-/** Map a parsed string verdict onto the AuditVerdict enum (default warning). */
-function toVerdict(v: string | undefined): AuditVerdict {
-  if (v === 'pass') return AuditVerdict.PASS;
-  if (v === 'fail') return AuditVerdict.FAIL;
-  return AuditVerdict.WARNING;
-}
-
-/** Extract the outermost JSON object from an LLM response. */
-function parseReviewJson(raw: string): ReviewOutput | null {
-  const fence = raw.match(/\`\`\`(?:json)?\s*\n?([\s\S]*?)\`\`\`/);
-  const candidate = fence ? fence[1] : raw;
-  const match = candidate.match(/\{[\s\S]*\}/);
-  if (!match) return null;
-  try {
-    return JSON.parse(match[0]) as ReviewOutput;
-  } catch {
-    return null;
-  }
-}
 
 function guidelinesText(guidelines: FlowGuideline[]): string {
   if (guidelines.length === 0) return '(No guidelines configured for this organization)';
@@ -292,7 +268,7 @@ export class FlowRunnerService {
     };
 
     const result = await executeFlowGraph(graph, ctx, exec, { signal, maxSteps: 50 });
-    const parsed = parseReviewJson(result.output);
+    const parsed = parseComplianceJson<ReviewOutput>(result.output);
     return toOutcome(parsed, flow, start, promptTokens, completionTokens, result.toolCallCount);
   }
 

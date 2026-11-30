@@ -1,14 +1,25 @@
 import { StateGraph, END, MemorySaver } from '@langchain/langgraph';
-import { BaseMessage, AIMessage, ToolMessage, HumanMessage } from '@langchain/core/messages';
+import { BaseMessage, AIMessage, ToolMessage } from '@langchain/core/messages';
 import { Annotation } from '@langchain/langgraph';
+import { callDeepSeekWithRawTools } from '../audits/llm-deepseek';
 
 /**
  * ReviewState — the state object flowing through the LangGraph pipeline.
  *
  * Two-phase pipeline:
- *   Phase 1: Code Review (fetchDiff → generateReview → humanGate → postToGitHub)
- *   Phase 2: Test Generation (generateTests → reviewTests → testHumanGate → postTestComment)
+ *   Phase 1: Code Review (fetchDiff → reviewAgent ⇄ → humanGate → postToGitHub)
+ *   Phase 2: Test Generation (testGenAgent ⇄ → reviewTests → testHumanGate → postTestComment)
  *   Phase 2 is optional — runs only when the human selects test generation on approve.
+ *
+ * Node taxonomy (ReAct design):
+ *   Agentic nodes — LLM + tool loop; they call tools, observe, and loop back
+ *   on themselves via conditional edges until they emit a final answer:
+ *     - reviewAgent   (Phase 1) — ReadFile tool loop
+ *     - testGenAgent  (Phase 2) — ReadFile tool loop
+ *   Plain nodes — single pass, no tool loop:
+ *     - fetchDiff, humanGate, postToGitHub                    (Phase 1)
+ *     - reviewTests (single-shot LLM critic), testHumanGate,
+ *       postTestComment                                        (Phase 2)
  */
 
 export const ReviewState = Annotation.Root({
@@ -91,41 +102,6 @@ export function setGraphDependencies(params: { deepseekApiKey?: string; githubTo
 // ============================================================================
 
 /**
- * Call the DeepSeek API with messages and optional tool definitions.
- * Returns the complete LLM response message.
- */
-async function callDeepSeek(
-  apiMessages: Array<Record<string, unknown>>,
-  tools?: Array<Record<string, unknown>>,
-): Promise<{ content: string; tool_calls?: Array<Record<string, unknown>> }> {
-  const apiKey = deepseekApiKey || process.env.DEEPSEEK_API_KEY || '';
-  const response = await fetch('https://api.deepseek.com/v1/chat/completions', {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${apiKey}`,
-    },
-    body: JSON.stringify({
-      model: 'deepseek-chat',
-      messages: apiMessages,
-      tools: tools || [],
-      temperature: 0.3,
-      max_tokens: 4096,
-    }),
-  });
-
-  if (!response.ok) {
-    const err = await response.text();
-    throw new Error(`DeepSeek API error ${response.status}: ${err}`);
-  }
-
-  const data = await response.json();
-  const choice = data.choices?.[0]?.message;
-  if (!choice) throw new Error('No response from DeepSeek');
-  return choice;
-}
-
-/**
  * Fetch a single file's content from GitHub.
  */
 async function fetchFileContent(
@@ -160,10 +136,12 @@ async function fetchDiffNode(state: ReviewStateType): Promise<Partial<ReviewStat
 }
 
 /**
- * Node 2: generateReview — calls DeepSeek API with tool loop support.
+ * Node: reviewAgent (agentic) — ReAct code-review loop.
+ * Calls DeepSeek with the ReadFile tool; while the model requests files, the
+ * node executes the tool and loops back on itself, then emits the final review.
  */
-async function generateReviewNode(state: ReviewStateType): Promise<Partial<ReviewStateType>> {
-  console.log(`[LangGraph] generateReview: PR #${state.prNumber}, turn ${state.toolCallCount}, revision ${state.revisionCount}`);
+async function reviewAgentNode(state: ReviewStateType): Promise<Partial<ReviewStateType>> {
+  console.log(`[LangGraph] reviewAgent: PR #${state.prNumber}, turn ${state.toolCallCount}, revision ${state.revisionCount}`);
 
   const repoContextBlock = state.repoContext
     ? `\n## Repository Context\n${state.repoContext.slice(0, 4000)}\n`
@@ -257,16 +235,23 @@ async function generateReviewNode(state: ReviewStateType): Promise<Partial<Revie
   }];
 
   try {
-    const choice = await callDeepSeek(apiMessages, tools);
+    const result = await callDeepSeekWithRawTools({
+      apiKey: deepseekApiKey || process.env.DEEPSEEK_API_KEY || '',
+      model: 'deepseek-chat',
+      temperature: 0.3,
+      maxTokens: 4096,
+      messages: apiMessages,
+      tools,
+    });
 
-    if (choice.tool_calls && choice.tool_calls.length > 0 && state.toolCallCount < 10) {
-      console.log(`[LangGraph] Tool calls: ${choice.tool_calls.map((t: Record<string, unknown>) => (t.function as Record<string, string>).name).join(', ')}`);
+    if (result.toolCalls.length > 0 && state.toolCallCount < 10) {
+      console.log(`[LangGraph] Tool calls: ${result.toolCalls.map((t) => t.function.name).join(', ')}`);
 
-      const assistantMsg = new AIMessage({ content: choice.content || '' });
-      (assistantMsg as Record<string, unknown>).tool_calls = choice.tool_calls;
+      const assistantMsg = new AIMessage({ content: result.content || '' });
+      (assistantMsg as Record<string, unknown>).tool_calls = result.toolCalls;
 
       const newMessages: BaseMessage[] = [assistantMsg];
-      for (const tc of choice.tool_calls) {
+      for (const tc of result.toolCalls) {
         if (tc.function.name === 'ReadFile') {
           const args = JSON.parse(tc.function.arguments);
           const content = await fetchFileContent(state.owner, state.repo, state.commitSha, args.path);
@@ -286,7 +271,7 @@ async function generateReviewNode(state: ReviewStateType): Promise<Partial<Revie
       };
     }
 
-    const reviewText = choice.content || 'No review generated';
+    const reviewText = result.content || 'No review generated';
     console.log(`[LangGraph] Review complete: ${reviewText.length} chars`);
 
     return {
@@ -296,7 +281,7 @@ async function generateReviewNode(state: ReviewStateType): Promise<Partial<Revie
       humanFeedback: '',
     };
   } catch (err) {
-    console.error('[LangGraph] generateReview error:', err);
+    console.error('[LangGraph] reviewAgent error:', err);
     return {
       reviewText: `## Review Error\n\nFailed to generate review: ${(err as Error).message}`,
       status: 'awaiting_approval',
@@ -323,14 +308,16 @@ async function postToGitHubNode(state: ReviewStateType): Promise<Partial<ReviewS
 // ============================================================================
 
 /**
- * Node: generateTests — LLM writes unit/integration tests for the diff.
+ * Node: testGenAgent (agentic) — ReAct test-generation loop.
+ * LLM writes unit/integration tests, reading source/test files via the
+ * ReadFile tool and looping back until it has enough context.
  *
  * Uses the changed files and diff to generate test code. The test type
  * selection (unit, integration, or both) comes from state.testTypes.
  */
-async function generateTestsNode(state: ReviewStateType): Promise<Partial<ReviewStateType>> {
+async function testGenAgentNode(state: ReviewStateType): Promise<Partial<ReviewStateType>> {
   const types = state.testTypes.join(' and ');
-  console.log(`[LangGraph] generateTests: PR #${state.prNumber}, types=[${state.testTypes.join(', ')}]`);
+  console.log(`[LangGraph] testGenAgent: PR #${state.prNumber}, types=[${state.testTypes.join(', ')}]`);
 
   // Build repo context: project structure, test framework, existing test patterns
   const repoContextBlock = state.repoContext
@@ -403,17 +390,24 @@ async function generateTestsNode(state: ReviewStateType): Promise<Partial<Review
   }];
 
   try {
-    const choice = await callDeepSeek(apiMessages, tools);
+    const result = await callDeepSeekWithRawTools({
+      apiKey: deepseekApiKey || process.env.DEEPSEEK_API_KEY || '',
+      model: 'deepseek-chat',
+      temperature: 0.3,
+      maxTokens: 4096,
+      messages: apiMessages,
+      tools,
+    });
 
     // Tool call loop — same pattern as code reviewer
-    if (choice.tool_calls && choice.tool_calls.length > 0 && state.testToolCallCount < 8) {
-      console.log(`[LangGraph] Test tool calls: ${choice.tool_calls.map((t: Record<string, unknown>) => (t.function as Record<string, string>).name).join(', ')}`);
+    if (result.toolCalls.length > 0 && state.testToolCallCount < 8) {
+      console.log(`[LangGraph] Test tool calls: ${result.toolCalls.map((t) => t.function.name).join(', ')}`);
 
-      const assistantMsg = new AIMessage({ content: choice.content || '' });
-      (assistantMsg as Record<string, unknown>).tool_calls = choice.tool_calls;
+      const assistantMsg = new AIMessage({ content: result.content || '' });
+      (assistantMsg as Record<string, unknown>).tool_calls = result.toolCalls;
 
       const newMessages: BaseMessage[] = [assistantMsg];
-      for (const tc of choice.tool_calls) {
+      for (const tc of result.toolCalls) {
         if (tc.function.name === 'ReadFile') {
           const args = JSON.parse(tc.function.arguments);
           const content = await fetchFileContent(state.owner, state.repo, state.commitSha, args.path);
@@ -432,7 +426,7 @@ async function generateTestsNode(state: ReviewStateType): Promise<Partial<Review
       };
     }
 
-    const testContent = choice.content || '// No tests generated';
+    const testContent = result.content || '// No tests generated';
     console.log(`[LangGraph] Tests generated: ${testContent.length} chars`);
 
     return {
@@ -441,7 +435,7 @@ async function generateTestsNode(state: ReviewStateType): Promise<Partial<Review
       testMessages: [new AIMessage(testContent)],
     };
   } catch (err) {
-    console.error('[LangGraph] generateTests error:', err);
+    console.error('[LangGraph] testGenAgent error:', err);
     return {
       generatedTestsContent: `// Test generation failed: ${(err as Error).message}`,
       testStatus: 'awaiting_approval',
@@ -450,7 +444,8 @@ async function generateTestsNode(state: ReviewStateType): Promise<Partial<Review
 }
 
 /**
- * Node: reviewTests — LLM reviews the generated tests for correctness and coverage.
+ * Node: reviewTests (plain) — single-shot LLM critic, no tools.
+ * Reviews the generated tests for correctness and coverage in one call.
  */
 async function reviewTestsNode(state: ReviewStateType): Promise<Partial<ReviewStateType>> {
   console.log(`[LangGraph] reviewTests: PR #${state.prNumber}, test content ${state.generatedTestsContent.length} chars`);
@@ -491,8 +486,15 @@ async function reviewTestsNode(state: ReviewStateType): Promise<Partial<ReviewSt
   ];
 
   try {
-    const choice = await callDeepSeek(apiMessages);
-    const reviewText = choice.content || 'No test review generated';
+    const result = await callDeepSeekWithRawTools({
+      apiKey: deepseekApiKey || process.env.DEEPSEEK_API_KEY || '',
+      model: 'deepseek-chat',
+      temperature: 0.3,
+      maxTokens: 4096,
+      messages: apiMessages,
+      tools: [],
+    });
+    const reviewText = result.content || 'No test review generated';
 
     console.log(`[LangGraph] Test review complete: ${reviewText.length} chars`);
 
@@ -528,29 +530,29 @@ async function postTestCommentNode(state: ReviewStateType): Promise<Partial<Revi
 
 function afterHumanGate(state: ReviewStateType): string {
   switch (state.status) {
-    case 'reviewing': return 'generateReview';
+    case 'reviewing': return 'reviewAgent';
     case 'awaiting_approval': return 'postToGitHub';
     case 'cancelled': return 'END';
     default: return 'postToGitHub';
   }
 }
 
-function afterGenerateReview(state: ReviewStateType): string {
-  if (state.status === 'reviewing') return 'generateReview';
+function afterReviewAgent(state: ReviewStateType): string {
+  if (state.status === 'reviewing') return 'reviewAgent';
   return 'humanGate';
 }
 
 /** After code review posted: check if Phase 2 is needed */
 function afterPostToGitHub(state: ReviewStateType): string {
   if (state.generateTests && state.testTypes.length > 0) {
-    return 'generateTests';
+    return 'testGenAgent';
   }
   return 'END';
 }
 
 /** After test generation: loop if still fetching files, review if done */
-function afterGenerateTests(state: ReviewStateType): string {
-  if (state.testStatus === 'generating') return 'generateTests';
+function afterTestGenAgent(state: ReviewStateType): string {
+  if (state.testStatus === 'generating') return 'testGenAgent';
   if (state.testStatus === 'reviewing_tests') return 'reviewTests';
   return 'testHumanGate';
 }
@@ -574,35 +576,35 @@ export function buildReviewGraph() {
   const graph = new StateGraph(ReviewState)
     // Phase 1
     .addNode('fetchDiff', fetchDiffNode)
-    .addNode('generateReview', generateReviewNode)
+    .addNode('reviewAgent', reviewAgentNode)
     .addNode('humanGate', humanGateNode)
     .addNode('postToGitHub', postToGitHubNode)
     // Phase 2
-    .addNode('generateTests', generateTestsNode)
+    .addNode('testGenAgent', testGenAgentNode)
     .addNode('reviewTests', reviewTestsNode)
     .addNode('testHumanGate', testHumanGateNode)
     .addNode('postTestComment', postTestCommentNode)
 
     // Phase 1 edges
     .addEdge('__start__', 'fetchDiff')
-    .addEdge('fetchDiff', 'generateReview')
-    .addConditionalEdges('generateReview', afterGenerateReview, {
-      generateReview: 'generateReview',
+    .addEdge('fetchDiff', 'reviewAgent')
+    .addConditionalEdges('reviewAgent', afterReviewAgent, {
+      reviewAgent: 'reviewAgent',
       humanGate: 'humanGate',
     })
     .addConditionalEdges('humanGate', afterHumanGate, {
-      generateReview: 'generateReview',
+      reviewAgent: 'reviewAgent',
       postToGitHub: 'postToGitHub',
       END: END,
     })
     .addConditionalEdges('postToGitHub', afterPostToGitHub, {
-      generateTests: 'generateTests',
+      testGenAgent: 'testGenAgent',
       END: END,
     })
 
     // Phase 2 edges
-    .addConditionalEdges('generateTests', afterGenerateTests, {
-      generateTests: 'generateTests',
+    .addConditionalEdges('testGenAgent', afterTestGenAgent, {
+      testGenAgent: 'testGenAgent',
       reviewTests: 'reviewTests',
       testHumanGate: 'testHumanGate',
     })
