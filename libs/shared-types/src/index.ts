@@ -492,6 +492,34 @@ export type ExperimentStatus = 'draft' | 'running' | 'paused' | 'completed';
 export type ReviewDecisionAction = 'approve' | 'revise' | 'cancel';
 
 /**
+ * Who made a review decision, relative to the code being reviewed.
+ *   - author   — the PR author (self-review; inherently biased toward leniency)
+ *   - reviewer — an independent team reviewer
+ *   - admin    — a governance/org admin (independent, highest authority)
+ *
+ * Only independent decisions (reviewer/admin) are promoted to reference
+ * reviews; author self-approval is recorded but treated as biased.
+ */
+export type ReviewDeciderRole = 'author' | 'reviewer' | 'admin';
+
+/**
+ * Objective post-hoc outcome of a reviewed change. Unlike acceptance, this is
+ * (closer to) ground truth: an adverse outcome means the review missed a real
+ * problem.
+ *   - none        — no adverse outcome observed
+ *   - ci_failure  — the change broke CI/tests after review
+ *   - incident    — the change caused a production incident
+ *   - rollback    — the change was rolled back
+ *   - security    — the change introduced a security issue
+ */
+export type ObjectiveOutcomeKind =
+  | 'none'
+  | 'ci_failure'
+  | 'incident'
+  | 'rollback'
+  | 'security';
+
+/**
  * MODEL_CATALOG — the vendor → sub-model hierarchy used by the report page.
  * Baseline for the DeepSeek-first evaluation is `deepseek-v4-pro`.
  */

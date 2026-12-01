@@ -1,4 +1,5 @@
 import {
+  BadRequestException,
   Body,
   Controller,
   Get,
@@ -17,6 +18,7 @@ import type {
   AuditStrategy,
   ExperimentStatus,
   MetricsWeights,
+  ObjectiveOutcomeKind,
 } from '@aigov/shared-types';
 
 @Controller('experiments')
@@ -193,6 +195,26 @@ export class ExperimentsController {
   @UseGuards(AuthGuard('api-key'))
   async recordTelemetry(@Body() body: Record<string, unknown>) {
     return this.evalService.recordTelemetry(body as never);
+  }
+
+  /**
+   * Feed the objective-outcome anchor: a CI/incident/rollback signal that a
+   * previously reviewed change later failed in a real, verifiable way. This is
+   * the ground-truth-ish signal used to filter references (an approved review
+   * whose code broke is NOT a good reference).
+   */
+  @Post('telemetry/outcome')
+  @UseGuards(AuthGuard('api-key'))
+  async recordOutcome(
+    @Body() body: { traceId: string; outcome: ObjectiveOutcomeKind },
+  ) {
+    const valid: ObjectiveOutcomeKind[] = ['none', 'ci_failure', 'incident', 'rollback', 'security'];
+    if (!valid.includes(body.outcome)) {
+      throw new BadRequestException(
+        `Invalid outcome "${body.outcome}". Use one of: ${valid.join(', ')}`,
+      );
+    }
+    return this.evalService.recordObjectiveOutcome(body.traceId, body.outcome);
   }
 
   @Post(':id/references/generate')

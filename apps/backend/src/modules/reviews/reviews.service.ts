@@ -2,8 +2,12 @@ import { Injectable } from '@nestjs/common';
 import { InjectQueue } from '@nestjs/bullmq';
 import { Queue } from 'bullmq';
 import { randomUUID } from 'crypto';
+import { eq, desc } from 'drizzle-orm';
+import { db } from '../../database/client';
+import { pendingReviews, pendingTestReviews } from '../../database/schema';
 import type { ReviewJobData } from './review.processor';
 import { ExperimentsService } from '../experiments/experiments.service';
+import type { ReviewDeciderRole } from '@aigov/shared-types';
 
 /**
  * ReviewsService — Manages HITL review threads and state.
@@ -17,6 +21,11 @@ import { ExperimentsService } from '../experiments/experiments.service';
  *
  * Test generation (Phase 2):
  *   done (code review) → generating → reviewing_tests → awaiting_approval → posting → done
+ *
+ * State is persisted in Postgres (pending_reviews / pending_test_reviews) so a
+ * review survives a restart and is shared across worker replicas. The
+ * thread→arm mapping (experimentId + variantId) rides on the same rows for
+ * A/B attribution.
  */
 
 export interface PendingReview {
@@ -35,6 +44,8 @@ export interface PendingReview {
   contextRetrieved?: Record<string, unknown>;
   status: 'awaiting_approval' | 'posting' | 'done' | 'cancelled';
   revisionCount: number;
+  experimentId?: string;
+  variantId?: string;
   createdAt: string;
 }
 
@@ -51,15 +62,62 @@ export interface PendingTestReview {
   testReviewText: string;
   testTypes: string[];
   status: 'awaiting_approval' | 'posting' | 'done' | 'cancelled';
+  experimentId?: string;
+  variantId?: string;
   createdAt: string;
 }
 
 const MAX_REVISIONS = 3;
 
+type ReviewStatus = PendingReview['status'];
+
+function toPendingReview(row: typeof pendingReviews.$inferSelect): PendingReview {
+  return {
+    threadId: row.threadId,
+    prNumber: row.prNumber,
+    prTitle: row.prTitle ?? '',
+    owner: row.owner,
+    repo: row.repo,
+    sourceBranch: row.sourceBranch ?? '',
+    targetBranch: row.targetBranch ?? '',
+    author: row.author ?? '',
+    reviewText: row.reviewText,
+    diffContent: row.diffContent ?? undefined,
+    taskDescription: row.taskDescription ?? undefined,
+    guidelines: row.guidelines ?? undefined,
+    contextRetrieved: row.contextRetrieved ?? undefined,
+    status: row.status as ReviewStatus,
+    revisionCount: row.revisionCount,
+    experimentId: row.experimentId ?? undefined,
+    variantId: row.variantId ?? undefined,
+    createdAt: row.createdAt.toISOString(),
+  };
+}
+
+function toPendingTestReview(
+  row: typeof pendingTestReviews.$inferSelect,
+): PendingTestReview {
+  return {
+    threadId: row.threadId,
+    prNumber: row.prNumber,
+    prTitle: row.prTitle ?? '',
+    owner: row.owner,
+    repo: row.repo,
+    sourceBranch: row.sourceBranch ?? '',
+    targetBranch: row.targetBranch ?? '',
+    author: row.author ?? '',
+    generatedTestsContent: row.generatedTestsContent,
+    testReviewText: row.testReviewText,
+    testTypes: row.testTypes ?? [],
+    status: row.status as ReviewStatus,
+    experimentId: row.experimentId ?? undefined,
+    variantId: row.variantId ?? undefined,
+    createdAt: row.createdAt.toISOString(),
+  };
+}
+
 @Injectable()
 export class ReviewsService {
-  private readonly reviews = new Map<string, PendingReview>();
-  private readonly testReviews = new Map<string, PendingTestReview>();
   private webSocketServer: { emit: (event: string, data: unknown) => void } | null = null;
 
   constructor(
@@ -81,18 +139,38 @@ export class ReviewsService {
   }
 
   /**
-   * Save a pending code review and notify WebSocket clients.
+   * Save (upsert) a pending code review and notify WebSocket clients.
    */
   async savePendingReview(
     threadId: string,
     review: Omit<PendingReview, 'threadId' | 'createdAt' | 'revisionCount'> & { revisionCount?: number },
   ): Promise<void> {
-    this.reviews.set(threadId, {
-      ...review,
+    const values = {
+      prNumber: review.prNumber,
+      prTitle: review.prTitle,
+      owner: review.owner,
+      repo: review.repo,
+      sourceBranch: review.sourceBranch,
+      targetBranch: review.targetBranch,
+      author: review.author,
+      reviewText: review.reviewText,
+      diffContent: review.diffContent ?? null,
+      taskDescription: review.taskDescription ?? null,
+      guidelines: review.guidelines ?? null,
+      contextRetrieved: review.contextRetrieved ?? null,
+      status: review.status,
       revisionCount: review.revisionCount ?? 0,
-      threadId,
-      createdAt: new Date().toISOString(),
-    });
+      experimentId: review.experimentId ?? null,
+      variantId: review.variantId ?? null,
+    };
+
+    await db
+      .insert(pendingReviews)
+      .values({ threadId, ...values })
+      .onConflictDoUpdate({
+        target: pendingReviews.threadId,
+        set: { ...values, updatedAt: new Date() },
+      });
 
     if (this.webSocketServer) {
       this.webSocketServer.emit('review:complete', {
@@ -112,17 +190,35 @@ export class ReviewsService {
   }
 
   /**
-   * Save a pending test review (Phase 2) and notify clients.
+   * Save (upsert) a pending test review (Phase 2) and notify clients.
    */
   async savePendingTestReview(
     threadId: string,
     review: Omit<PendingTestReview, 'threadId' | 'createdAt'>,
   ): Promise<void> {
-    this.testReviews.set(threadId, {
-      ...review,
-      threadId,
-      createdAt: new Date().toISOString(),
-    });
+    const values = {
+      prNumber: review.prNumber,
+      prTitle: review.prTitle,
+      owner: review.owner,
+      repo: review.repo,
+      sourceBranch: review.sourceBranch,
+      targetBranch: review.targetBranch,
+      author: review.author,
+      generatedTestsContent: review.generatedTestsContent,
+      testReviewText: review.testReviewText,
+      testTypes: review.testTypes,
+      status: review.status,
+      experimentId: review.experimentId ?? null,
+      variantId: review.variantId ?? null,
+    };
+
+    await db
+      .insert(pendingTestReviews)
+      .values({ threadId, ...values })
+      .onConflictDoUpdate({
+        target: pendingTestReviews.threadId,
+        set: { ...values, updatedAt: new Date() },
+      });
 
     if (this.webSocketServer) {
       this.webSocketServer.emit('review:complete', {
@@ -141,23 +237,39 @@ export class ReviewsService {
   }
 
   async getReview(threadId: string): Promise<PendingReview | null> {
-    return this.reviews.get(threadId) || null;
+    const [row] = await db
+      .select()
+      .from(pendingReviews)
+      .where(eq(pendingReviews.threadId, threadId))
+      .limit(1);
+    return row ? toPendingReview(row) : null;
   }
 
   async getTestReview(threadId: string): Promise<PendingTestReview | null> {
-    return this.testReviews.get(threadId) || null;
+    const [row] = await db
+      .select()
+      .from(pendingTestReviews)
+      .where(eq(pendingTestReviews.threadId, threadId))
+      .limit(1);
+    return row ? toPendingTestReview(row) : null;
   }
 
   async listPending(): Promise<PendingReview[]> {
-    return Array.from(this.reviews.values())
-      .filter((r) => r.status === 'awaiting_approval')
-      .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+    const rows = await db
+      .select()
+      .from(pendingReviews)
+      .where(eq(pendingReviews.status, 'awaiting_approval'))
+      .orderBy(desc(pendingReviews.createdAt));
+    return rows.map(toPendingReview);
   }
 
   async listPendingTestReviews(): Promise<PendingTestReview[]> {
-    return Array.from(this.testReviews.values())
-      .filter((r) => r.status === 'awaiting_approval')
-      .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+    const rows = await db
+      .select()
+      .from(pendingTestReviews)
+      .where(eq(pendingTestReviews.status, 'awaiting_approval'))
+      .orderBy(desc(pendingTestReviews.createdAt));
+    return rows.map(toPendingTestReview);
   }
 
   /**
@@ -167,8 +279,10 @@ export class ReviewsService {
     threadId: string,
     feedback: string,
     starRating?: number,
+    deciderRole?: ReviewDeciderRole,
+    deciderId?: string,
   ): Promise<{ revisionCount: number; remaining: number }> {
-    const review = this.reviews.get(threadId);
+    const review = await this.getReview(threadId);
     if (!review) throw new Error(`Review ${threadId} not found`);
     if (review.status !== 'awaiting_approval') {
       throw new Error(`Review ${threadId} is not awaiting approval (current: ${review.status})`);
@@ -179,9 +293,10 @@ export class ReviewsService {
       throw new Error(`Maximum revision rounds (${MAX_REVISIONS}) reached. Please approve or cancel.`);
     }
 
-    review.revisionCount = newCount;
-    review.status = 'posting';
-    this.reviews.set(threadId, review);
+    await db
+      .update(pendingReviews)
+      .set({ revisionCount: newCount, status: 'posting', updatedAt: new Date() })
+      .where(eq(pendingReviews.threadId, threadId));
 
     await this.reviewQueue.add('review-revise', { threadId, feedback });
 
@@ -192,6 +307,8 @@ export class ReviewsService {
       action: 'revise',
       revisionCount: newCount,
       note: feedback,
+      deciderRole: deciderRole ?? 'author',
+      deciderId: deciderId ?? null,
       starRating: starRating ?? null,
       aiReviewOutput: review.reviewText,
       modifiedReview: feedback,
@@ -219,12 +336,16 @@ export class ReviewsService {
     generateTests?: boolean,
     testTypes?: string[],
     starRating?: number,
+    deciderRole?: ReviewDeciderRole,
+    deciderId?: string,
   ): Promise<void> {
-    const review = this.reviews.get(threadId);
+    const review = await this.getReview(threadId);
     if (!review) throw new Error(`Review ${threadId} not found`);
 
-    review.status = 'posting';
-    this.reviews.set(threadId, review);
+    await db
+      .update(pendingReviews)
+      .set({ status: 'posting', updatedAt: new Date() })
+      .where(eq(pendingReviews.threadId, threadId));
 
     await this.experimentsService.recordHumanDecision({
       threadId,
@@ -233,6 +354,8 @@ export class ReviewsService {
       action: 'approve',
       revisionCount: review.revisionCount,
       note: notes,
+      deciderRole: deciderRole ?? 'author',
+      deciderId: deciderId ?? null,
       starRating: starRating ?? null,
       aiReviewOutput: review.reviewText,
       modifiedReview: notes ?? null,
@@ -249,11 +372,13 @@ export class ReviewsService {
    * Approve generated tests (Phase 2) — post to GitHub.
    */
   async approveTestsReview(threadId: string): Promise<void> {
-    const review = this.testReviews.get(threadId);
+    const review = await this.getTestReview(threadId);
     if (!review) throw new Error(`Test review ${threadId} not found`);
 
-    review.status = 'posting';
-    this.testReviews.set(threadId, review);
+    await db
+      .update(pendingTestReviews)
+      .set({ status: 'posting', updatedAt: new Date() })
+      .where(eq(pendingTestReviews.threadId, threadId));
 
     await this.reviewQueue.add('test-post', { threadId });
 
@@ -262,11 +387,19 @@ export class ReviewsService {
     }
   }
 
-  async cancelReview(threadId: string, starRating?: number): Promise<void> {
-    const review = this.reviews.get(threadId);
+  async cancelReview(
+    threadId: string,
+    starRating?: number,
+    deciderRole?: ReviewDeciderRole,
+    deciderId?: string,
+  ): Promise<void> {
+    const review = await this.getReview(threadId);
     if (!review) throw new Error(`Review ${threadId} not found`);
-    review.status = 'cancelled';
-    this.reviews.set(threadId, review);
+
+    await db
+      .update(pendingReviews)
+      .set({ status: 'cancelled', updatedAt: new Date() })
+      .where(eq(pendingReviews.threadId, threadId));
 
     await this.experimentsService.recordHumanDecision({
       threadId,
@@ -274,6 +407,8 @@ export class ReviewsService {
       prNumber: review.prNumber,
       action: 'cancel',
       revisionCount: review.revisionCount,
+      deciderRole: deciderRole ?? 'author',
+      deciderId: deciderId ?? null,
       starRating: starRating ?? null,
       aiReviewOutput: review.reviewText,
       codeSnippet: review.diffContent ?? null,
@@ -287,18 +422,20 @@ export class ReviewsService {
    * Cancel a pending test review.
    */
   async cancelTestReview(threadId: string): Promise<void> {
-    const review = this.testReviews.get(threadId);
+    const review = await this.getTestReview(threadId);
     if (!review) throw new Error(`Test review ${threadId} not found`);
-    review.status = 'cancelled';
-    this.testReviews.set(threadId, review);
+
+    await db
+      .update(pendingTestReviews)
+      .set({ status: 'cancelled', updatedAt: new Date() })
+      .where(eq(pendingTestReviews.threadId, threadId));
   }
 
   async updateReviewStatus(threadId: string, status: PendingReview['status']): Promise<void> {
-    const review = this.reviews.get(threadId) || this.testReviews.get(threadId);
-    if (review && 'status' in review) {
-      (review as PendingReview).status = status as PendingReview['status'];
-      if (this.reviews.has(threadId)) this.reviews.set(threadId, review as PendingReview);
-    }
+    await db
+      .update(pendingReviews)
+      .set({ status, updatedAt: new Date() })
+      .where(eq(pendingReviews.threadId, threadId));
 
     // Notify desktop in real-time — avoids waiting for polling cycle
     if (this.webSocketServer) {

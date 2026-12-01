@@ -1,5 +1,5 @@
 import { Injectable, NotFoundException } from '@nestjs/common';
-import { and, eq, gte } from 'drizzle-orm';
+import { and, eq, gte, inArray, isNull, or } from 'drizzle-orm';
 import { db } from '../../database/client';
 import {
   evalSummaries,
@@ -8,7 +8,11 @@ import {
   referenceEvals,
   reviewTelemetry,
 } from '../../database/schema';
-import type { AuditStrategy } from '@aigov/shared-types';
+import type {
+  AuditStrategy,
+  ObjectiveOutcomeKind,
+  ReviewDeciderRole,
+} from '@aigov/shared-types';
 import { FlowRunnerService, type FlowGuideline } from '../flow-runner/flow-runner.service';
 import { MetricsService } from '../metrics/metrics.service';
 import { costUsdOf } from './experiment-stats';
@@ -41,6 +45,9 @@ export class EvalService {
     humanAction?: 'approve' | 'revise' | 'cancel' | null;
     humanModifiedReview?: string | null;
     starRating?: number | null;
+    deciderRole?: ReviewDeciderRole | null;
+    deciderId?: string | null;
+    objectiveOutcome?: ObjectiveOutcomeKind | null;
     latencyMs?: number | null;
     promptTokens?: number | null;
     completionTokens?: number | null;
@@ -61,6 +68,9 @@ export class EvalService {
       humanAction: input.humanAction ?? null,
       humanModifiedReview: input.humanModifiedReview ?? null,
       starRating: input.starRating ?? null,
+      deciderRole: input.deciderRole ?? 'author',
+      deciderId: input.deciderId ?? null,
+      objectiveOutcome: input.objectiveOutcome ?? 'none',
       latencyMs: input.latencyMs ?? null,
       promptTokens: input.promptTokens ?? null,
       completionTokens: input.completionTokens ?? null,
@@ -77,12 +87,41 @@ export class EvalService {
     return { traceId: input.traceId };
   }
 
+  /**
+   * Record a post-hoc objective outcome for a review (e.g. the change later
+   * broke CI, caused an incident, or was rolled back). This is the objective
+   * anchor: an adverse outcome means the review missed a real problem,
+   * regardless of what the human clicked at review time.
+   */
+  async recordObjectiveOutcome(traceId: string, outcome: ObjectiveOutcomeKind): Promise<void> {
+    await db
+      .update(reviewTelemetry)
+      .set({ objectiveOutcome: outcome })
+      .where(eq(reviewTelemetry.traceId, traceId));
+  }
+
   async generateReferences() {
+    // Only independent deciders (reviewer/admin) promote to references; author
+    // self-review is recorded but treated as biased toward leniency.
+    const independent = inArray(reviewTelemetry.deciderRole, ['reviewer', 'admin']);
+    // An approved review that later produced an adverse outcome (CI failure,
+    // incident, rollback, security) is NOT a good reference — the "approve"
+    // label was demonstrably wrong.
+    const noAdverseOutcome = or(
+      isNull(reviewTelemetry.objectiveOutcome),
+      eq(reviewTelemetry.objectiveOutcome, 'none'),
+    );
+
     const gold = await db.select().from(reviewTelemetry).where(
-      and(eq(reviewTelemetry.humanAction, 'revise'), gte(reviewTelemetry.starRating, 3)),
+      and(eq(reviewTelemetry.humanAction, 'revise'), gte(reviewTelemetry.starRating, 3), independent),
     );
     const silver = await db.select().from(reviewTelemetry).where(
-      and(eq(reviewTelemetry.humanAction, 'approve'), gte(reviewTelemetry.starRating, 4)),
+      and(
+        eq(reviewTelemetry.humanAction, 'approve'),
+        gte(reviewTelemetry.starRating, 4),
+        independent,
+        noAdverseOutcome,
+      ),
     );
     let g = 0;
     for (const row of gold) {

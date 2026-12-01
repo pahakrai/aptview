@@ -21,6 +21,7 @@ import type {
   ExperimentStatus,
   MetricsWeights,
   ReviewDecisionAction,
+  ReviewDeciderRole,
 } from '@aigov/shared-types';
 import type { BenchmarkInputSnapshot } from '@aigov/shared-types';
 import { FlowRunnerService } from '../flow-runner/flow-runner.service';
@@ -100,6 +101,10 @@ export interface ReviewDecisionInput {
   action: ReviewDecisionAction;
   revisionCount: number;
   note?: string | null;
+  /** Who made the decision (defaults to 'author' — treated as biased). */
+  deciderRole?: ReviewDeciderRole;
+  /** Opaque identity of the decider (username/email), for audit + dedup. */
+  deciderId?: string | null;
   /** Optional telemetry fields captured for the reference-based eval flow. */
   starRating?: number | null;
   modifiedReview?: string | null;
@@ -361,6 +366,8 @@ export class ExperimentsService {
       humanAction: input.action,
       humanModifiedReview: input.modifiedReview ?? input.note ?? null,
       starRating: input.starRating ?? null,
+      deciderRole: input.deciderRole ?? 'author',
+      deciderId: input.deciderId ?? null,
       aiReviewOutput: input.aiReviewOutput ?? null,
       codeSnippet: input.codeSnippet ?? null,
       taskDescription: input.taskDescription ?? null,

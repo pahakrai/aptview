@@ -657,6 +657,11 @@ export const reviewTelemetry = pgTable('review_telemetry', {
   humanAction: reviewDecisionActionEnum('human_action'),
   humanModifiedReview: text('human_modified_review'),
   starRating: integer('star_rating'),
+  deciderRole: varchar('decider_role', { length: 50 }).notNull().default('author'),
+  deciderId: varchar('decider_id', { length: 255 }),
+  objectiveOutcome: varchar('objective_outcome', { length: 50 })
+    .notNull()
+    .default('none'),
   latencyMs: integer('latency_ms'),
   promptTokens: integer('prompt_tokens'),
   completionTokens: integer('completion_tokens'),
@@ -735,5 +740,75 @@ export const evalSummaries = pgTable('eval_summaries', {
     table.experimentId,
     table.variantId,
     table.metric,
+  ),
+}));
+
+// ============================================================================
+// HITL review state — durable pending-review records (LangGraph reviews)
+// ============================================================================
+
+/**
+ * pending_reviews — durable state for an in-flight HITL code review thread.
+ * Previously held in an in-memory Map; persisted so a review survives a
+ * restart and is shared across worker replicas.
+ *
+ * experimentId + variantId form the thread→arm mapping: populated once the
+ * A/B layer assigns a variant at review start, so human decisions can be
+ * attributed to an arm (see review_decisions / experiment_runs).
+ */
+export const pendingReviews = pgTable('pending_reviews', {
+  id: uuid('id').defaultRandom().primaryKey(),
+  threadId: varchar('thread_id', { length: 255 }).notNull().unique(),
+  prNumber: integer('pr_number').notNull(),
+  prTitle: varchar('pr_title', { length: 512 }),
+  owner: varchar('owner', { length: 255 }).notNull(),
+  repo: varchar('repo', { length: 255 }).notNull(),
+  sourceBranch: varchar('source_branch', { length: 255 }),
+  targetBranch: varchar('target_branch', { length: 255 }),
+  author: varchar('author', { length: 255 }),
+  reviewText: text('review_text').notNull(),
+  diffContent: text('diff_content'),
+  taskDescription: text('task_description'),
+  guidelines: text('guidelines'),
+  contextRetrieved: jsonb('context_retrieved').$type<Record<string, unknown>>(),
+  status: varchar('status', { length: 50 }).notNull().default('awaiting_approval'),
+  revisionCount: integer('revision_count').notNull().default(0),
+  experimentId: uuid('experiment_id').references(() => experiments.id, {
+    onDelete: 'set null',
+  }),
+  variantId: varchar('variant_id', { length: 50 }),
+  createdAt: timestamp('created_at').defaultNow().notNull(),
+  updatedAt: timestamp('updated_at').defaultNow().notNull(),
+}, (table) => ({
+  pendingReviewsStatusIdx: index('pending_reviews_status_idx').on(table.status),
+}));
+
+/**
+ * pending_test_reviews — durable state for an in-flight Phase 2 test review
+ * (generated tests awaiting approval). Same persistence rationale as above.
+ */
+export const pendingTestReviews = pgTable('pending_test_reviews', {
+  id: uuid('id').defaultRandom().primaryKey(),
+  threadId: varchar('thread_id', { length: 255 }).notNull().unique(),
+  prNumber: integer('pr_number').notNull(),
+  prTitle: varchar('pr_title', { length: 512 }),
+  owner: varchar('owner', { length: 255 }).notNull(),
+  repo: varchar('repo', { length: 255 }).notNull(),
+  sourceBranch: varchar('source_branch', { length: 255 }),
+  targetBranch: varchar('target_branch', { length: 255 }),
+  author: varchar('author', { length: 255 }),
+  generatedTestsContent: text('generated_tests_content').notNull(),
+  testReviewText: text('test_review_text').notNull(),
+  testTypes: jsonb('test_types').$type<string[]>(),
+  status: varchar('status', { length: 50 }).notNull().default('awaiting_approval'),
+  experimentId: uuid('experiment_id').references(() => experiments.id, {
+    onDelete: 'set null',
+  }),
+  variantId: varchar('variant_id', { length: 50 }),
+  createdAt: timestamp('created_at').defaultNow().notNull(),
+  updatedAt: timestamp('updated_at').defaultNow().notNull(),
+}, (table) => ({
+  pendingTestReviewsStatusIdx: index('pending_test_reviews_status_idx').on(
+    table.status,
   ),
 }));
