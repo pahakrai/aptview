@@ -3,7 +3,7 @@ import { AuditVerdict } from '@aigov/shared-types';
 /**
  * compliance.ts — shared, pure helpers for normalizing code-compliance output.
  *
- * Every audit engine (inline / sandbox / sdk / deepseek / flow) produces a
+ * Every audit engine (inline / sdk / deepseek / flow) produces a
  * compliance verdict plus 0–100 scores. The LLM-backed engines return
  * loosely-shaped JSON (often wrapped in markdown fences or prefixed with
  * prose), so this module is the single source of truth for:

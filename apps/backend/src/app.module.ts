@@ -12,7 +12,6 @@ import { DecompositionModule } from './modules/decomposition/decomposition.modul
 import { StandardsModule } from './modules/standards/standards.module';
 import { WebhooksModule } from './modules/webhooks/webhooks.module';
 import { ReviewsModule } from './modules/reviews/reviews.module';
-import { LogAnalyzerModule } from './modules/log-analyzer/log-analyzer.module';
 import { SsoModule } from './modules/sso/sso.module';
 import { MetricsModule } from './modules/metrics/metrics.module';
 import { AgentStructuresModule } from './modules/agent-structures/agent-structures.module';
@@ -50,7 +49,6 @@ import { HealthController } from './modules/health.controller';
     StandardsModule,
     WebhooksModule,
     ReviewsModule,
-    LogAnalyzerModule,
     SsoModule,
     MetricsModule,
     AgentStructuresModule,

@@ -2,9 +2,9 @@
  * llm-deepseek.ts — direct DeepSeek chat API client for the audits pipeline.
  *
  * This powers the additive `deepseek` audit engine (as opposed to `inline`
- * regex, `sdk` (Claude Agent SDK), and `sandbox` (CodeWhale)). It also serves
- * the reviews and log-analyzer graphs, so every DeepSeek caller shares one
- * transport instead of re-implementing the fetch/auth/error handling.
+ * regex and `sdk` (Claude Agent SDK)). It also serves the review pipeline, so
+ * every DeepSeek caller shares one transport instead of re-implementing the
+ * fetch/auth/error handling.
  *
  * Variants:
  *   - callDeepSeekChat          — non-streaming, no tools

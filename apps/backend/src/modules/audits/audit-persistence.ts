@@ -5,7 +5,7 @@ import { AuditVerdict } from '@aigov/shared-types';
 /**
  * audit-persistence.ts — shared persistence for audit results.
  *
- * Every audit engine (inline / sandbox / sdk / deepseek / flow) wrote the same
+ * Every audit engine (inline / sdk / deepseek / flow) wrote the same
  * two inserts by hand: an `ai_audits` row plus an optional `scope_violations`
  * row. This module centralizes that so the engines only pass a normalized
  * record and (optionally) the scope-creep details.

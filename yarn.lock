@@ -12,12 +12,6 @@ __metadata:
   languageName: node
   linkType: hard
 
-"@aigov/database-client@npm:*, @aigov/database-client@workspace:libs/database-client":
-  version: 0.0.0-use.local
-  resolution: "@aigov/database-client@workspace:libs/database-client"
-  languageName: unknown
-  linkType: soft
-
 "@aigov/shared-types@npm:*, @aigov/shared-types@workspace:libs/shared-types":
   version: 0.0.0-use.local
   resolution: "@aigov/shared-types@workspace:libs/shared-types"
@@ -7098,7 +7092,6 @@ __metadata:
   version: 0.0.0-use.local
   resolution: "backend@workspace:apps/backend"
   dependencies:
-    "@aigov/database-client": "npm:*"
     "@aigov/shared-types": "npm:*"
     "@aigov/utils": "npm:*"
     "@anthropic-ai/claude-agent-sdk": "npm:^0.3.0"

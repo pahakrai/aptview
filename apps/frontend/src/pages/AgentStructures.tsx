@@ -244,7 +244,6 @@ export default function AgentStructures() {
                 <option value="deepseek">deepseek</option>
                 <option value="inline">inline</option>
                 <option value="sdk">sdk</option>
-                <option value="sandbox">sandbox</option>
               </select>
             </div>
           </div>

@@ -45,7 +45,6 @@ jobs:
       - name: Build shared libs
         run: |
           yarn workspace @aigov/shared-types build
-          yarn workspace @aigov/database-client build
           yarn workspace @aigov/utils build
 
       - name: Run backend tests

@@ -15,14 +15,13 @@ import {
   type DeepSeekMessage,
 } from '../audits/llm-deepseek';
 import { clampScore, toVerdict, parseComplianceJson } from '../audits/compliance';
-import { McpBridge, type McpServerConfig } from '../log-analyzer/mcp-bridge';
 import {
   executeFlowGraph,
   presetGraph,
   type GraphContext,
   type GraphExecutors,
 } from './flow-graph';
-import { buildSkillSchema, executeSkill, listGuardSkills } from './tool-catalog';
+import { buildSkillSchema, executeSkill } from './tool-catalog';
 
 export interface FlowGuideline {
   name: string;
@@ -179,13 +178,8 @@ export class FlowRunnerService {
     let completionTokens = 0;
 
     const toolConfig = strategy.toolChain?.toolConfig ?? {};
-    const guardSkills = listGuardSkills(strategy.toolChain?.skills ?? []);
-    const mcp = await this.connectMcp(strategy.toolChain?.mcp ?? [], toolConfig);
     const skillSchema = buildSkillSchema(strategy.toolChain?.skills ?? []);
-    const toolSchema: Array<Record<string, unknown>> = [
-      ...skillSchema,
-      ...(mcp ? mcp.tools : []),
-    ];
+    const toolSchema: Array<Record<string, unknown>> = [...skillSchema];
 
     const ctx: GraphContext = {
       messages: [],
@@ -239,30 +233,6 @@ export class FlowRunnerService {
           tenantId: input.tenantId,
         });
         if (skill !== null) return skill;
-
-        // MCP path: run enabled guard skills (tenant isolation, PII, …)
-        // before the tool call reaches the external server.
-        let scopedArgs = args;
-        for (const guardSkill of guardSkills) {
-          if (!guardSkill.guard) continue;
-          const res = guardSkill.guard(args, {
-            tenantId: input.tenantId,
-            toolName: name,
-          });
-          if (res.action === 'block') {
-            return 'BLOCKED by ' + guardSkill.name + ': ' + (res.reason ?? 'policy violation');
-          }
-          if (res.action === 'rewrite' && res.args) scopedArgs = res.args;
-        }
-
-        if (mcp) {
-          try {
-            const r = await mcp.bridge.callTool(name, scopedArgs);
-            return (r.content ?? []).map((c) => c.text ?? '').join('\n');
-          } catch (err) {
-            return 'MCP tool error: ' + (err as Error).message;
-          }
-        }
         return 'Unknown tool: ' + name;
       },
     };
@@ -272,73 +242,4 @@ export class FlowRunnerService {
     return toOutcome(parsed, flow, start, promptTokens, completionTokens, result.toolCallCount);
   }
 
-  /** Connect the arm's MCP servers; returns null when none connect. */
-  private async connectMcp(
-    names: string[],
-    toolConfig: Record<string, Record<string, unknown>>,
-  ): Promise<{ bridge: McpBridge; tools: Array<Record<string, unknown>> } | null> {
-    if (names.length === 0) return null;
-    const configs = this.buildMcpConfigs(names, toolConfig);
-    if (Object.keys(configs).length === 0) return null;
-    const bridge = new McpBridge();
-    const mcpTools = await bridge.connect(configs);
-    if (mcpTools.length === 0) return null;
-    const tools = mcpTools.map((t) => ({
-      type: 'function',
-      function: {
-        name: t.name,
-        description: t.description || 'MCP tool: ' + t.name,
-        parameters: t.inputSchema || { type: 'object', properties: {} },
-      },
-    }));
-    return { bridge, tools };
-  }
-
-  /** Map arm toolChain.mcp names to MCP server configs; per-tool config wins over env. */
-  private buildMcpConfigs(
-    names: string[],
-    toolConfig: Record<string, Record<string, unknown>>,
-  ): Record<string, McpServerConfig> {
-    const configs: Record<string, McpServerConfig> = {};
-    const defaultMode = this.configService.get<string>('MCP_TRANSPORT_MODE') || 'sse';
-    for (const name of names) {
-      const cfg = toolConfig[name] ?? {};
-      const key = name.toUpperCase();
-      const transport = String(cfg.transport ?? defaultMode);
-      const url = (cfg.url as string | undefined) ?? this.configService.get<string>('MCP_' + key + '_URL');
-      const command = (cfg.command as string | undefined) ?? this.configService.get<string>('MCP_' + key + '_COMMAND');
-      const argsRaw = (cfg.args as string | undefined) ?? this.configService.get<string>('MCP_' + key + '_ARGS');
-      const env = this.buildMcpEnv(cfg);
-      if (transport === 'stdio' && command) {
-        configs[name] = {
-          transport: 'stdio',
-          command,
-          args: argsRaw ? argsRaw.split(' ') : [],
-          ...(env ? { env } : {}),
-        };
-      } else if (url) {
-        configs[name] = { transport: 'sse', url, ...(env ? { env } : {}) };
-      }
-    }
-    return configs;
-  }
-
-  /** Fold extra per-tool config (namespace, region, credentials…) into env vars. */
-  private buildMcpEnv(cfg: Record<string, unknown>): Record<string, string> | undefined {
-    const reserved = new Set(['transport', 'url', 'command', 'args']);
-    const env: Record<string, string> = {};
-    for (const [k, v] of Object.entries(cfg)) {
-      if (reserved.has(k) || v === undefined || v === null || v === '') continue;
-      env['MCP_' + k.toUpperCase()] = this.resolveSecretRef(v);
-    }
-    return Object.keys(env).length > 0 ? env : undefined;
-  }
-
-  /** Resolve a secretRef (env:VAR) from process.env; pass other values through. */
-  private resolveSecretRef(v: unknown): string {
-    if (typeof v === 'string' && v.startsWith('env:')) {
-      return process.env[v.slice(4)] ?? '';
-    }
-    return typeof v === 'string' ? v : JSON.stringify(v);
-  }
 }

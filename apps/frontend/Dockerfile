@@ -6,7 +6,6 @@ COPY package.json yarn.lock .yarnrc.yml ./
 COPY apps/backend/package.json ./apps/backend/
 COPY apps/frontend/package.json ./apps/frontend/
 COPY apps/desktop/package.json ./apps/desktop/
-COPY libs/database-client/package.json ./libs/database-client/
 COPY libs/shared-types/package.json ./libs/shared-types/
 COPY libs/utils/package.json ./libs/utils/
 
@@ -39,7 +38,6 @@ COPY package.json yarn.lock ./
 COPY apps/backend/package.json ./apps/backend/
 COPY apps/frontend/package.json ./apps/frontend/
 COPY apps/desktop/package.json ./apps/desktop/
-COPY libs/database-client/package.json ./libs/database-client/
 COPY libs/shared-types/package.json ./libs/shared-types/
 COPY libs/utils/package.json ./libs/utils/
 

@@ -352,7 +352,7 @@ export interface ModelEntry {
 }
 
 /** How an audit is produced. `deepseek` = direct DeepSeek chat API (new, additive). */
-export type AuditEngine = 'inline' | 'sdk' | 'sandbox' | 'deepseek';
+export type AuditEngine = 'inline' | 'sdk' | 'deepseek';
 
 export type PromptVariant = 'baseline' | 'json' | 'cot' | 'few-shot';
 

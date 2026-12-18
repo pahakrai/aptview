@@ -9,7 +9,6 @@ export default {
   },
   moduleNameMapper: {
     '^@aigov/shared-types$': '<rootDir>/../../libs/shared-types/src/index.ts',
-    '^@aigov/database-client$': '<rootDir>/../../libs/database-client/src/index.ts',
     '^@aigov/utils$': '<rootDir>/../../libs/utils/src/index.ts',
   },
   collectCoverageFrom: ['src/**/*.ts', '!src/main.ts', '!src/**/*.module.ts'],

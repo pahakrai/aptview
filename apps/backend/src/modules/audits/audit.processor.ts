@@ -11,7 +11,6 @@ import {
   AuditStrategy,
   PromptVariant,
 } from '@aigov/shared-types';
-import { SandboxService } from './sandbox.service';
 import { formatChangedFilesForPrompt } from './diff-parser';
 import { callDeepSeekChat } from './llm-deepseek';
 import { clampScore, parseComplianceJson, scoreGuidelines } from './compliance';
@@ -23,13 +22,11 @@ import { FlowRunnerService } from '../flow-runner/flow-runner.service';
 /**
  * AuditProcessor — BullMQ worker for code review jobs.
  *
- * Supports three analysis modes:
+ * Supports two analysis modes:
  *   - INLINE (default): Runs regex pattern matching in-process. Fast and
  *     config-free. Suitable for dev and pattern-only audits.
  *   - SDK: Uses Claude Agent SDK in-process for AI-powered semantic analysis.
  *     Zero infrastructure overhead, fast startup. Set AUDIT_MODE=sdk.
- *   - SANDBOX: Spawns an ephemeral K8s Job running CodeWhale for AI-powered
- *     semantic analysis with full container isolation. Set AUDIT_MODE=sandbox.
  *
  * All modes compute three percentage scores:
  *   - complianceScore (0–100): % of guidelines the code passed
@@ -59,10 +56,9 @@ interface AuditOutcome {
 
 @Processor('audits')
 export class AuditProcessor extends WorkerHost {
-  private readonly auditMode: 'inline' | 'sandbox' | 'sdk';
+  private readonly auditMode: 'inline' | 'sdk';
 
   constructor(
-    private readonly sandboxService: SandboxService,
     private readonly configService: ConfigService,
     private readonly experimentsService: ExperimentsService,
     private readonly flowRunner: FlowRunnerService,
@@ -70,8 +66,7 @@ export class AuditProcessor extends WorkerHost {
   ) {
     super();
     const mode = this.configService.get<string>('AUDIT_MODE');
-    if (mode === 'sandbox') this.auditMode = 'sandbox';
-    else if (mode === 'sdk') this.auditMode = 'sdk';
+    if (mode === 'sdk') this.auditMode = 'sdk';
     else this.auditMode = 'inline';
   }
 
@@ -116,7 +111,6 @@ export class AuditProcessor extends WorkerHost {
       return this.processViaFlow(job, activeFlow.variant, activeFlow.id);
     }
 
-    if (this.auditMode === 'sandbox') return this.processViaSandbox(job);
     if (this.auditMode === 'sdk') return this.processViaSDK(job);
     return this.processInline(job);
   }
@@ -238,8 +232,6 @@ export class AuditProcessor extends WorkerHost {
     switch (arm.strategy.engine) {
       case 'deepseek':
         return this.processViaDeepSeek(job, arm.strategy);
-      case 'sandbox':
-        return this.processViaSandbox(job);
       case 'sdk':
         return this.processViaSDK(job);
       case 'inline':
@@ -293,114 +285,6 @@ export class AuditProcessor extends WorkerHost {
     if (errorCount > 0) return AuditVerdict.FAIL;
     if (warningCount > 0) return AuditVerdict.WARNING;
     return AuditVerdict.PASS;
-  }
-
-  // =========================================================================
-  // SANDBOX MODE — K8s Job via CodeWhale
-  // =========================================================================
-
-  private async processViaSandbox(
-    job: Job<AuditRequest>,
-  ): Promise<AuditOutcome> {
-    const startTime = Date.now();
-    const {
-      organizationId,
-      repositoryId,
-      prNumber,
-      prTitle,
-      commitSha,
-      diffContent,
-      changedFiles = {},
-      taskDescription,
-    } = job.data;
-
-    // Load org guidelines for the prompt
-    const guidelines = await db
-      .select()
-      .from(codeGuidelines)
-      .where(eq(codeGuidelines.organizationId, organizationId));
-
-    const activeGuidelines = guidelines.filter((g) => g.isEnabled);
-
-    // Build the analysis prompt
-    const prompt = this.buildAuditPrompt({
-      prTitle,
-      diffContent,
-      changedFiles,
-      taskDescription,
-      guidelines: activeGuidelines,
-    });
-
-    // Submit to K8s sandbox
-    const jobId = job.id || `direct-${Date.now()}`;
-    const result = await this.sandboxService.runAudit({
-      jobId,
-      prompt,
-    });
-
-    const durationMs = Date.now() - startTime;
-
-    // Parse CodeWhale's JSON output
-    const sv = result.parsed as SandboxOutput | null;
-
-    const verdict: AuditVerdict = sv?.verdict ?? AuditVerdict.WARNING;
-    const totalViolations = sv?.totalViolations ?? 0;
-    const errorCount = sv?.errorCount ?? 0;
-    const warningCount = sv?.warningCount ?? 0;
-    const scopeCreepDetected = sv?.scopeCreepDetected ?? false;
-    const actualLoc = sv?.actualLoc ?? 0;
-    const estimatedLoc = sv?.estimatedLoc ?? 150;
-
-    // Scores from AI — validated to 0–100 range
-    const complianceScore = clampScore(sv?.complianceScore ?? null);
-    const efficiencyScore = clampScore(sv?.efficiencyScore ?? null);
-    const coverageScore = clampScore(sv?.coverageScore ?? null);
-
-    // Persist audit record
-    const audit = await persistAudit(
-      {
-        organizationId,
-        repositoryId,
-        prNumber,
-        prTitle,
-        commitSha,
-        verdict,
-        totalViolations,
-        errorCount,
-        warningCount,
-        scopeCreepDetected,
-        complianceScore,
-        efficiencyScore,
-        coverageScore,
-        actualLoc,
-        estimatedLoc,
-        auditDurationMs: durationMs,
-      },
-      scopeCreepDetected
-        ? {
-            filePath: sv?.scopeFile ?? 'N/A',
-            description:
-              sv?.scopeDescription ??
-              `AI analysis detected scope creep. Actual LOC (${actualLoc}) vs estimated (${estimatedLoc}).`,
-            actualLoc,
-            expectedLoc: estimatedLoc,
-          }
-        : null,
-    );
-
-    console.log(
-      `Sandbox audit ${audit.id}: ${verdict}, ${totalViolations}v, scores c=${complianceScore} e=${efficiencyScore} cov=${coverageScore}, ${durationMs}ms`,
-    );
-
-    return {
-      auditId: audit.id,
-      verdict,
-      complianceScore,
-      efficiencyScore,
-      coverageScore,
-      latencyMs: durationMs,
-      parseOk: sv !== null,
-    };
   }
 
   // =========================================================================
@@ -572,7 +456,7 @@ export class AuditProcessor extends WorkerHost {
 
     const activeGuidelines = guidelines.filter((g) => g.isEnabled);
 
-    // Build the same prompt used by sandbox mode
+    // Build the analysis prompt
     const prompt = this.buildAuditPrompt({
       prTitle,
       diffContent,
@@ -625,7 +509,7 @@ export class AuditProcessor extends WorkerHost {
 
     // Combine accumulated text and parse JSON
     const rawText = sdkResult.content.map((c) => c.text).join('\n');
-    const sd = parseComplianceJson<SandboxOutput>(rawText);
+    const sd = parseComplianceJson<EngineOutput>(rawText);
 
     const durationMs = Date.now() - startTime;
 
@@ -741,11 +625,11 @@ export class AuditProcessor extends WorkerHost {
       userPrompt,
     });
 
-    const sd = parseComplianceJson<SandboxOutput>(content);
+    const sd = parseComplianceJson<EngineOutput>(content);
     const parseOk = sd !== null;
     const durationMs = Date.now() - startTime;
 
-    // Extract scores (same shape as sandbox/SDK output)
+    // Extract scores (same shape as the SDK output)
     const verdict: AuditVerdict = sd?.verdict ?? AuditVerdict.WARNING;
     const totalViolations = sd?.totalViolations ?? 0;
     const errorCount = sd?.errorCount ?? 0;
@@ -921,8 +805,8 @@ export class AuditProcessor extends WorkerHost {
   // =========================================================================
 }
 
-/** Shape of the JSON output expected from CodeWhale sandbox. */
-interface SandboxOutput {
+/** Shape of the JSON output expected from the AI engines (sdk/deepseek). */
+interface EngineOutput {
   verdict: AuditVerdict;
   totalViolations: number;
   errorCount: number;

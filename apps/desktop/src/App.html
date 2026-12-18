@@ -37,45 +37,6 @@
     .tab-btn:hover { color:#e2e8f0; }
     .tab-btn.active { color:#22c55e; border-bottom-color:#22c55e; }
 
-    /* Log Checker overlay */
-    #log-checker-overlay { display:none; position:fixed; inset:0; background:#020617; z-index:200; flex-direction:column; }
-    #log-checker-overlay.open { display:flex; }
-    #log-checker-header { display:flex; align-items:center; gap:12px; padding:10px 16px; background:#0f172a; border-bottom:1px solid #1e293b; }
-    #log-checker-header h2 { font-size:14px; font-weight:600; flex:1; }
-    #log-checker-body { flex:1; display:flex; gap:0; overflow:hidden; }
-    .log-input-panel { width:420px; min-width:320px; display:flex; flex-direction:column; border-right:1px solid #1e293b; background:#0a0f1a; }
-    .log-input-header { padding:12px 16px; border-bottom:1px solid #1e293b; display:flex; align-items:center; gap:8px; }
-    .log-input-header label { font-size:11px; font-weight:600; color:#94a3b8; text-transform:uppercase; letter-spacing:0.5px; }
-    .log-input-body { flex:1; padding:12px; display:flex; flex-direction:column; gap:10px; }
-    .log-textarea { flex:1; min-height:200px; background:#0f172a; border:1px solid #1e293b; border-radius:6px; color:#e2e8f0; font-family:'JetBrains Mono',monospace; font-size:12px; padding:12px; resize:vertical; line-height:1.5; }
-    .log-textarea:focus { outline:none; border-color:#7c3aed; }
-    .log-file-upload { display:flex; align-items:center; gap:8px; }
-    .log-file-upload input[type="file"] { display:none; }
-    .log-file-name { font-size:11px; color:#94a3b8; font-family:'JetBrains Mono',monospace; max-width:200px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
-    .log-file-clear { color:#64748b; cursor:pointer; font-size:14px; }
-    .log-stats { font-size:10px; color:#64748b; display:flex; gap:12px; }
-
-    .log-output-panel { flex:1; display:flex; flex-direction:column; overflow:hidden; }
-    .log-output-header { padding:12px 16px; border-bottom:1px solid #1e293b; display:flex; align-items:center; gap:8px; }
-    .log-output-body { flex:1; padding:16px; overflow-y:auto; font-size:13px; line-height:1.6; }
-    .log-output-body h3 { color:#22c55e; font-size:14px; margin:16px 0 8px; }
-    .log-output-body h3:first-child { margin-top:0; }
-    .log-output-body code { background:#1e293b; padding:1px 6px; border-radius:3px; font-family:'JetBrains Mono',monospace; font-size:11px; color:#f59e0b; }
-    .log-output-body pre { background:#0f172a; border:1px solid #1e293b; border-radius:6px; padding:12px; overflow-x:auto; font-family:'JetBrains Mono',monospace; font-size:11px; line-height:1.5; margin:8px 0; }
-    .log-output-body .error-highlight { color:#ef4444; }
-    .log-output-body .warn-highlight { color:#f59e0b; }
-    .log-output-placeholder { color:#475569; font-size:14px; display:flex; align-items:center; justify-content:center; height:100%; text-align:center; line-height:1.8; }
-
-    /* Prompt-based input */
-    .prompt-suggestions { display:flex; flex-direction:column; gap:6px; margin-bottom:12px; flex:1; overflow-y:auto; }
-    .prompt-chip { padding:10px 14px; background:#0f172a; border:1px solid #1e293b; border-radius:8px; font-size:12px; color:#94a3b8; cursor:pointer; transition:all 0.15s; line-height:1.4; }
-    .prompt-chip:hover { background:#1e293b; border-color:#334155; color:#e2e8f0; }
-    .prompt-chip:active { background:#1e293b; border-color:#7c3aed; }
-    .prompt-input-row { display:flex; gap:8px; }
-    .prompt-input { flex:1; padding:10px 14px; background:#0f172a; border:1px solid #1e293b; border-radius:8px; color:#e2e8f0; font-family:inherit; font-size:13px; outline:none; }
-    .prompt-input:focus { border-color:#7c3aed; }
-    .prompt-input::placeholder { color:#475569; }
-
     /* Activity Board */
     #activity-bar { display:flex; align-items:center; gap:12px; padding:8px 16px; background:#0f172a; border-bottom:1px solid #1e293b; font-size:12px; position:relative; }
     .activity-item { display:flex; align-items:center; gap:5px; color:#94a3b8; }
@@ -181,7 +142,6 @@
     <span style="flex:1"></span>
     <span class="review-count" id="review-count"></span>
     <button class="btn btn-primary" id="btn-retry" onclick="retryConnection()" style="display:none">Retry Connection</button>
-    <button class="btn btn-accent" onclick="openLogChecker()" title="Analyze logs with AI">&#128269; Log Checker</button>
     <button class="btn-icon" onclick="toggleSettings()" title="Settings">&#9881;</button>
   </div>
 
@@ -328,45 +288,6 @@
     <button class="btn btn-danger" id="btn-cancel" disabled onclick="cancelReview()">Cancel Review</button>
   </div>
 
-  <!-- Log Checker Overlay -->
-  <div id="log-checker-overlay">
-    <div id="log-checker-header">
-      <h2>&#128269; Cluster Debugger — AI-Powered K8s Troubleshooting</h2>
-      <span style="font-size:11px;color:#64748b" id="log-checker-status">Ready</span>
-      <button class="btn btn-outline btn-sm" onclick="closeLogChecker()">&#10005; Close</button>
-    </div>
-    <div id="log-checker-body">
-      <div class="log-input-panel">
-        <div class="log-input-header">
-          <label>Ask a question about your cluster</label>
-        </div>
-        <div class="log-input-body">
-          <div class="prompt-suggestions" id="prompt-suggestions">
-            <div class="prompt-chip" onclick="usePrompt(this)">List all pods in production. Any crashing?</div>
-            <div class="prompt-chip" onclick="usePrompt(this)">Scan logs for errors in the last 15 minutes</div>
-            <div class="prompt-chip" onclick="usePrompt(this)">Check config for recent deployment — wrong endpoint?</div>
-            <div class="prompt-chip" onclick="usePrompt(this)">Find OOMKilled or CrashLoopBackOff pods</div>
-            <div class="prompt-chip" onclick="usePrompt(this)">Show me recurring error patterns grouped by frequency</div>
-          </div>
-          <div class="prompt-input-row">
-            <input type="text" class="prompt-input" id="prompt-input"
-              placeholder="e.g. Scan logs for payment-gateway from last 15 minutes and group errors..."
-              onkeydown="if(event.key==='Enter')analyzeLogs()">
-            <button class="btn btn-accent" id="btn-analyze" onclick="analyzeLogs()">&#9889; Analyze</button>
-          </div>
-        </div>
-      </div>
-      <div class="log-output-panel">
-        <div class="log-output-header">
-          <span style="font-size:11px;font-weight:600;color:#94a3b8;text-transform:uppercase;letter-spacing:0.5px;">Diagnostic Results</span>
-        </div>
-        <div class="log-output-body" id="log-output-body">
-          <div class="log-output-placeholder">Ask a question about your cluster, or click a suggestion above.<br><br>Kubetail MCP + DeepSeek will fetch logs, analyze errors, and return a diagnostic report.</div>
-        </div>
-      </div>
-    </div>
-  </div>
-
   <!-- Settings Overlay -->
   <div id="settings-overlay">
     <div class="settings-panel">
@@ -398,6 +319,5 @@
 
   <script src="https://cdn.socket.io/4.7.0/socket.io.min.js"></script>
   <script src="review-gate.js"></script>
-  <script src="log-checker.js"></script>
 </body>
 </html>

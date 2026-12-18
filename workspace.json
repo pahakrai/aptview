@@ -5,7 +5,6 @@
     "frontend": "apps/frontend",
     "backend": "apps/backend",
     "shared-types": "libs/shared-types",
-    "database-client": "libs/database-client",
     "utils": "libs/utils"
   }
 }

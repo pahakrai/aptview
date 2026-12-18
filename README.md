@@ -56,7 +56,6 @@ as they did before the layer existed. See
 | **Scoring / audits** | Automatic compliance/efficiency/coverage scoring per PR (feeds Pillar 2) |
 | **Standards** | Org-scoped coding guidelines (CRUD + PDF upload) |
 | **Task decomposition** | Break sprints/tasks into quantifiable sub-tasks with file boundaries |
-| **Cluster debugger** | AI-powered K8s log troubleshooting via MCP + DeepSeek |
 | **SSO** | OAuth 2.0 / OpenID Connect authorization server |
 | **Metrics** | Prometheus `/metrics` + Grafana dashboards |
 
@@ -73,7 +72,7 @@ later from logs.
 
 | Signal | Collected by | Written to |
 |---|---|---|
-| Scores (compliance / efficiency / coverage, 0–100) | `AuditProcessor` — LLM self-report (`sdk`/`sandbox`) or deterministic (`inline`) | `experiment_runs` · `ai_audits` |
+| Scores (compliance / efficiency / coverage, 0–100) | `AuditProcessor` — LLM self-report (`sdk`/`deepseek`) or deterministic (`inline`) | `experiment_runs` · `ai_audits` |
 | Verdict (pass / fail / warning) | audit engine | `experiment_runs` |
 | Latency | `AuditProcessor` wall-clock (`Date.now() - start`) | `experiment_runs.latency_ms` |
 | Tokens (prompt / completion) | LLM response `usage` | `experiment_runs.prompt_tokens` / `completion_tokens` |
@@ -134,14 +133,13 @@ aptview/
 │   │       │   ├── organizations/     tenants + enforcement mode
 │   │       │   ├── repositories/      repo linking, webhook config
 │   │       │   ├── webhooks/          GitHub/Jira/Linear ingestion (HMAC)
-│   │       │   ├── audits/            scoring pipeline (inline | sdk | sandbox)
+│   │       │   ├── audits/            scoring pipeline (inline | sdk | deepseek)
 │   │       │   ├── reviews/           HITL pipeline (LangGraph + DeepSeek)
 │   │       │   ├── decomposition/     task → sub-task breakdown
 │   │       │   ├── standards/         coding guidelines CRUD
 │   │       │   ├── experiments/       A/B live + benchmark + ranking + promotion
 │   │       │   ├── flow-runner/       flow-graph interpreter + tool catalog
 │   │       │   ├── agent-structures/  named, reusable agent designs
-│   │       │   ├── log-analyzer/      cluster debugger (LangGraph + MCP)
 │   │       │   ├── sso/               OAuth2/OIDC authorization server
 │   │       │   ├── metrics/           Prometheus metrics
 │   │       │   └── settings/          persisted feature flags
@@ -150,11 +148,10 @@ aptview/
 │   ├── frontend/             React + Vite + Tailwind dashboard
 │   │   └── src/pages/        Dashboard · Audit History · Standards ·
 │   │                         Experiments · Agent Structures · Settings
-│   └── desktop/              Electron HITL review panel + cluster debugger
+│   └── desktop/              Electron HITL review panel (human-approval gate)
 │                             (a yarn workspace, NOT an Nx project)
 ├── libs/
 │   ├── shared-types/         @aigov/shared-types (AuditStrategy, weights, flows)
-│   ├── database-client/      @aigov/database-client
 │   └── utils/                @aigov/utils
 ├── services/
 │   └── analytics/            Python FastAPI — stats (Welch t, Wilson CI, Cohen's d)
@@ -167,13 +164,12 @@ aptview/
 ├── scripts/                  db-reset.sh, generate-sso-keys.sh
 ├── skaffold.yaml             dev deploy (watch + port-forward)
 ├── skaffold.prod.yaml        staging/prod deploy
-├── docker-compose.yml        full dev stack (infra + backend + frontend + obs)
-└── polydom/                  ⚠️ UNRELATED project — see "Cleanup" below
+└── docker-compose.yml        full dev stack (infra + backend + frontend + obs)
 ```
 
-**Monorepo tooling:** Nx 19.8 + Yarn 4 (node-modules linker). The five Nx
-projects are `frontend`, `backend`, `shared-types`, `database-client`, `utils`
-(see `workspace.json`). `apps/desktop` is a Yarn workspace but is deliberately
+**Monorepo tooling:** Nx 19.8 + Yarn 4 (node-modules linker). The four Nx
+projects are `frontend`, `backend`, `shared-types`, `utils` (see
+`workspace.json`). `apps/desktop` is a Yarn workspace but is deliberately
 **not** an Nx project — it runs directly via `yarn workspace aigov-desktop start`.
 
 ---
@@ -185,7 +181,7 @@ branch) triggers **two independent pipelines in parallel**:
 
 | Pipeline | Queue | Engine | Output | Where you see it |
 |---|---|---|---|---|
-| **Scoring** (automatic) | BullMQ `audits` | `inline` \| `sdk` \| `sandbox` | compliance / efficiency / coverage % | Dashboard, desktop score bar, feeds A/B `experiment_runs` |
+| **Scoring** (automatic) | BullMQ `audits` | `inline` \| `sdk` \| `deepseek` | compliance / efficiency / coverage % | Dashboard, desktop score bar, feeds A/B `experiment_runs` |
 | **Review** (HITL) | BullMQ `reviews` | LangGraph (interrupt + MemorySaver) | markdown review + human gate | Desktop monitor, GitHub PR comment |
 
 ```
@@ -216,11 +212,10 @@ the goal it serves.
 
 | Worker | Queue | Trigger | Serves | What it does |
 |---|---|---|---|---|
-| `AuditProcessor` | `audits` | PR webhook (parallel with review) | Pillar 2 (feeds scoring) | Scores a PR in `inline` / `sdk` / `sandbox` mode |
+| `AuditProcessor` | `audits` | PR webhook (parallel with review) | Pillar 2 (feeds scoring) | Scores a PR in `inline` / `sdk` / `deepseek` mode |
 | `ReviewProcessor` | `reviews` | PR webhook | **Pillar 1** | Runs the LangGraph review; jobs: analyze → revise → post → test-post |
 | `DecompositionProcessor` | `decomposition` | Jira/Linear webhook or manual | Supporting | Breaks a task into sub-tasks with file boundaries |
 | `BenchmarksProcessor` | `benchmarks` | Experiments page / API | **Pillar 2** | Runs all experiment arms against one snapshot (cancellable, one at a time) |
-| `LogAnalyzerProcessor` | `log-analyzer` | Desktop "Cluster Debugger" | Supporting | LangGraph + MCP tool loop over K8s/cloud logs |
 
 ### Background services (outside BullMQ)
 
@@ -228,15 +223,14 @@ the goal it serves.
 |---|---|---|---|
 | **Python `analytics`** (`services/analytics`) | 8000 | Pillar 2 | Reads `experiment_runs`/`reference_evals`, computes Welch t-test, Cohen's d, Wilson/t CIs, writes `eval_summaries` back to Postgres |
 | **Prometheus metrics** (`metrics` module) | `/metrics` | Both | Exposes review/experiment/benchmark counters → Grafana |
-| **Socket.IO WebSocket** | 3000 | Pillar 1 + debugger | Streams review tokens / diagnostic output to desktop & dashboard |
-| **MCP sidecars** (k8s) | 8081–8084 | Debugger | `mcp-k8s`, `mcp-aws`, `mcp-kubetail`, `mcp-gcp` for the log-analyzer |
+| **Socket.IO WebSocket** | 3000 | Pillar 1 | Streams review tokens to the desktop HITL panel |
 
 ### State that is NOT in the background
 
 - **PostgreSQL** holds all durable records (`ai_audits`, `experiment_runs`,
   `review_decisions`, `active_flows`, `pending_reviews`, …).
 - **Redis** holds only BullMQ job transport (queues `audits`, `reviews`,
-  `decomposition`, `benchmarks`, `log-analyzer`).
+  `decomposition`, `benchmarks`).
 - **In-memory / LangGraph `MemorySaver`** holds paused review checkpoints.
   ⚠️ This is **not durable** — a backend restart drops in-flight reviews
   (the durable `pending_reviews` table exists, but the LangGraph checkpoint
@@ -284,12 +278,10 @@ Full setup (Cloudflare Tunnel, GitHub webhook, env vars): [docs/setup.md](docs/s
 |---|---|---|---|
 | `sdk` | Claude Agent SDK / direct DeepSeek | 15–45s | Daily use |
 | `inline` | Regex matching | <1s | Pattern-only checks |
-| `sandbox` | K8s ephemeral container (CodeWhale) | 30–80s | Production isolation |
+| `deepseek` | Direct DeepSeek chat (additive engine) | 15–45s | A/B arms, flow runner |
 
-`AUDIT_MODE` sets the fallback. With Pillar 2 enabled, a running experiment's
-bucket or a promoted `active_flow` overrides it. ⚠️ `sandbox` depends on
-`Dockerfile.runner` which currently `COPY`s a `codewhale` binary that is not in
-this repo — see Cleanup.
+`AUDIT_MODE` sets the fallback (`inline` or `sdk`). With Pillar 2 enabled, a
+running experiment's bucketed arm or a promoted `active_flow` overrides it.
 
 ---
 
@@ -305,31 +297,55 @@ this repo — see Cleanup.
 - **Agent Structures + visual canvas** — design named agent architectures and
   edit them as a node/edge flow graph.
 - **Percentage scores** — compliance, efficiency, coverage (not just pass/fail).
-- **Cluster debugger** — AI K8s troubleshooting via Kubetail/AWS/GCP/K8s MCP.
 - **Task decomposition, PDF standards upload, Cloudflare Tunnel, GitHub Actions CI.**
 
 ---
 
-## What's NOT part of the main goals (hygiene)
+## Cleanup & Scope
 
-Items below are outside (or broken leftovers of) the AIGov pillars.
+What's in-scope vs. out-of-scope relative to the two main goals.
 
-### Removed in cleanup
+### ✅ Removed already
 
-- **`polydom/`** — was a **separate, unrelated Nx monorepo** ("Event Booking App
-  for Casual Musicians"). It shared no code with AIGov and was referenced nowhere
-  in `apps/`, `libs/`, or `services/`. Removed from the repo (it belongs in its
-  own repository).
+- **`polydom/`** — a separate, unrelated Nx monorepo ("Event Booking App for
+  Casual Musicians"); moved out (belongs in its own repo).
 - **Local build/cache artifacts** (all git-ignored, cleared from disk):
   `apps/desktop/node_modules/`, `dist/`, `.codewhale/`, `.corepack/`,
   `.yarnglobal/`, `services/analytics/__pycache__/`.
+- **`libs/database-client/`** — unused shared lib (never imported; the backend
+  uses its own `apps/backend/src/database/client.ts`). Also dropped its
+  `workspace.json` entry, `tsconfig.base.json` path, `apps/backend/package.json`
+  dependency, and jest mapper.
+- **Sandbox scoring mode** — removed `sandbox.service.ts`, `processViaSandbox`,
+  `SandboxService` wiring (`audit.processor.ts`, `decomposition.processor.ts`,
+  `audits.module.ts`), `Dockerfile.runner`, `entrypoint.sh`, the
+  `codewhale-runner` namespace + RBAC + network-policy, and the `SANDBOX_*` env
+  vars. Scoring is now `inline` / `sdk` / `deepseek`.
+- **Cluster debugger + MCP log servers** — removed the `log-analyzer` module,
+  `mcp-bridge.ts`, `mcp-discovery.controller.ts`, the flow-runner MCP path +
+  `MCP_SOURCES`/guard skill in `tool-catalog.ts`, the desktop `log-checker.js`
+  + debugger UI, `k8s/mcp-config.yaml` + `rbac.yaml` + MCP sidecars (8081–8084)
+  + Dockerfile MCP installs + MCP secret placeholders. Orchestrator arms still
+  work with in-process skills only.
+- **`k8s/cloudflared.yaml`** — optional Cloudflare Tunnel manifest (not in
+  Skaffold). The **`cloudflared` CLI** workflow for testing local GitHub webhooks
+  is unaffected.
 
-### Still open — related but incomplete
+### ✅ Keep (do NOT remove)
 
-- **`Dockerfile.runner` + `entrypoint.sh`** — the `sandbox` mode's CodeWhale
-  runner image. It runs `COPY codewhale`, but **no `codewhale` binary exists in
-  the repo**, so the image cannot build as-is. Either vendor the binary or
-  disable/drop the `sandbox` engine.
+- **`metrics` module + Prometheus + Grafana** — the **visualization layer** for
+  the A/B metrics (acceptance rate, F1 vs reference, latency, cost). In-scope for
+  Pillar 2; decisions still read Postgres, Grafana only displays.
+- **`apps/desktop/` HITL gate** (`review-gate.js`, `main.js`) — the actual
+  human-approval gate (Pillar 1); the web frontend has no approve page.
+- **`libs/shared-types`**, **`libs/utils`** (`paginate`), **`structured-log.ts`**,
+  **SSO**, **webhooks**, **standards**, **decomposition** — all live, wired features.
+
+### Minor (optional, low priority)
+
+- `libs/utils/src/index.ts` — 6 of 7 helpers unused (only `paginate` imported).
+- Docs overlap: `agent-design.md`, `langgraph-guide.md`, `quick-reference.md`
+  vs `experiments.md` / `reviews.md`.
 
 ---
 

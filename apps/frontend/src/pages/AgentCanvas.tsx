@@ -48,7 +48,7 @@ interface StructureLite {
 }
 
 const VENDORS = ['deepseek', 'claude', 'gemini'];
-const ENGINES = ['deepseek', 'inline', 'sdk', 'sandbox'];
+const ENGINES = ['deepseek', 'inline', 'sdk'];
 const PROMPTS = ['baseline', 'json', 'cot', 'few-shot'];
 
 function defaultsFor(entry: ToolCatalogEntry): Record<string, unknown> {

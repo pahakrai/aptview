@@ -1,5 +1,5 @@
 import { Controller, Get } from '@nestjs/common';
-import { listSkillNames, listTools, MCP_SOURCES, REVIEW_SKILLS } from './tool-catalog';
+import { listSkillNames, listTools, REVIEW_SKILLS } from './tool-catalog';
 
 @Controller('tool-catalog')
 export class ToolCatalogController {
@@ -13,12 +13,7 @@ export class ToolCatalogController {
         configSchema: s.configSchema,
         parameters: s.parameters,
       })),
-      mcp: MCP_SOURCES.map((m) => ({
-        kind: m.kind,
-        name: m.name,
-        description: m.description,
-        configSchema: m.configSchema,
-      })),
+      mcp: [],
       skillNames: listSkillNames(),
       tools: listTools().map((t) => ({
         kind: t.kind,

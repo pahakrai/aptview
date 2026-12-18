@@ -21,7 +21,6 @@
     "baseUrl": ".",
     "paths": {
       "@aigov/shared-types": ["libs/shared-types/src/index.ts"],
-      "@aigov/database-client": ["libs/database-client/src/index.ts"],
       "@aigov/utils": ["libs/utils/src/index.ts"]
     }
   }
