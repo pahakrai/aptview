@@ -4,7 +4,6 @@
 # The backend:
 #   1. Serves REST API (port 3000)
 #   2. Runs BullMQ workers (audit + decomposition queues via Redis)
-#   3. Submits ephemeral K8s Jobs to codewhale-runner namespace
 #
 # Scaling: increase replicas for more concurrent API capacity.
 # BullMQ workers are in-process — each replica runs its own worker pool.
@@ -56,7 +55,7 @@ metadata:
     app.kubernetes.io/part-of: aigov
     app.kubernetes.io/component: backend
 spec:
-  replicas: 2
+  replicas: 1
   selector:
     matchLabels:
       app: backend
@@ -66,6 +65,10 @@ spec:
         app: backend
         app.kubernetes.io/part-of: aigov
         app.kubernetes.io/component: backend
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "3000"
+        prometheus.io/path: "/metrics"
     spec:
       serviceAccountName: backend-sa
       # Init container: run database migrations before the backend starts
@@ -96,8 +99,6 @@ spec:
           envFrom:
             - configMapRef:
                 name: aigov-config
-            - configMapRef:
-                name: aigov-mcp-config
           env:
             # Secrets
             - name: JWT_SECRET
@@ -128,24 +129,6 @@ spec:
             # SSO private key path (mounted from sso-private-key secret)
             - name: SSO_PRIVATE_KEY_PATH
               value: /secrets/sso/sso_private.pem
-            # -------------------------------------------------------------------
-            # MCP Server Configuration (auto-generated from feature flags)
-            # The LOG_ANALYZER_MCP_CONFIG JSON is built by the processor from
-            # the aigov-mcp-config ConfigMap feature flags. No secret needed.
-            # -------------------------------------------------------------------
-            # AWS credentials (for CloudWatch MCP server)
-            - name: AWS_ACCESS_KEY_ID
-              valueFrom:
-                secretKeyRef:
-                  name: aigov-secrets
-                  key: AWS_ACCESS_KEY_ID
-                  optional: true
-            - name: AWS_SECRET_ACCESS_KEY
-              valueFrom:
-                secretKeyRef:
-                  name: aigov-secrets
-                  key: AWS_SECRET_ACCESS_KEY
-                  optional: true
           resources:
             requests:
               cpu: 250m
@@ -167,205 +150,11 @@ spec:
             initialDelaySeconds: 10
             periodSeconds: 10
             timeoutSeconds: 3
-          # -------------------------------------------------------------------
-          # MCP Credential Volume Mounts (optional)
-          # -------------------------------------------------------------------
           volumeMounts:
-            - name: kubeconfig
-              mountPath: /secrets/kubeconfig
-              readOnly: true
-            - name: aws-credentials
-              mountPath: /secrets/aws
-              readOnly: true
-            - name: gcp-credentials
-              mountPath: /secrets/gcp
-              readOnly: true
             - name: sso-private-key
               mountPath: /secrets/sso
               readOnly: true
-      # ===================================================================
-      # MCP Server Sidecar Containers
-      # ===================================================================
-      # Each MCP server runs as a sidecar container in the same pod,
-      # exposing an HTTP/SSE endpoint on localhost. The backend's McpBridge
-      # connects via http://localhost:<port>/sse.
-      #
-      # These sidecars use the same aigov-backend image (MCP packages are
-      # pre-installed in the Dockerfile). They start regardless of feature
-      # flags — the backend only connects when flags are "true".
-      #
-      # Kubernetes MCP Server
-      #   Port: 8081  |  SSE endpoint: http://localhost:8081/sse
-      - name: mcp-k8s
-        image: aigov-backend:latest
-        imagePullPolicy: IfNotPresent
-        command: ["npx"]
-        args: ["-y", "@flux159/mcp-server-kubernetes", "--transport", "sse", "--port", "8081"]
-        ports:
-          - containerPort: 8081
-            name: mcp-k8s
-        volumeMounts:
-          - name: kubeconfig
-            mountPath: /secrets/kubeconfig
-            readOnly: true
-        env:
-          - name: KUBECONFIG
-            value: /secrets/kubeconfig/config
-        resources:
-          requests:
-            cpu: 50m
-            memory: 64Mi
-          limits:
-            cpu: 200m
-            memory: 128Mi
-        readinessProbe:
-          httpGet:
-            path: /sse
-            port: 8081
-          initialDelaySeconds: 5
-          periodSeconds: 10
-          timeoutSeconds: 3
-
-      # AWS CloudWatch MCP Server
-      #   Port: 8082  |  SSE endpoint: http://localhost:8082/sse
-      - name: mcp-aws
-        image: aigov-backend:latest
-        imagePullPolicy: IfNotPresent
-        command: ["npx"]
-        args: ["-y", "@awslabs/amazon-cloudwatch-logs-mcp", "--transport", "sse", "--port", "8082"]
-        ports:
-          - containerPort: 8082
-            name: mcp-aws
-        volumeMounts:
-          - name: aws-credentials
-            mountPath: /secrets/aws
-            readOnly: true
-        env:
-          - name: AWS_REGION
-            valueFrom:
-              configMapKeyRef:
-                name: aigov-mcp-config
-                key: AWS_REGION
-                optional: true
-          - name: AWS_SHARED_CREDENTIALS_FILE
-            value: /secrets/aws/credentials
-        resources:
-          requests:
-            cpu: 50m
-            memory: 64Mi
-          limits:
-            cpu: 200m
-            memory: 128Mi
-        readinessProbe:
-          httpGet:
-            path: /sse
-            port: 8082
-          initialDelaySeconds: 5
-          periodSeconds: 10
-          timeoutSeconds: 3
-
-      # Kubetail MCP Server (log aggregation across replicas)
-      #   Port: 8084  |  SSE endpoint: http://localhost:8084/sse
-      - name: mcp-kubetail
-        image: aigov-backend:latest
-        imagePullPolicy: IfNotPresent
-        command: ["uvx"]
-        args: ["kubetail-mcp", "--transport", "sse", "--port", "8084"]
-        ports:
-          - containerPort: 8084
-            name: mcp-kubetail
-        volumeMounts:
-          - name: kubeconfig
-            mountPath: /secrets/kubeconfig
-            readOnly: true
-        env:
-          - name: KUBECONFIG
-            value: /secrets/kubeconfig/config
-        resources:
-          requests:
-            cpu: 50m
-            memory: 64Mi
-          limits:
-            cpu: 200m
-            memory: 128Mi
-        readinessProbe:
-          httpGet:
-            path: /sse
-            port: 8084
-          initialDelaySeconds: 5
-          periodSeconds: 10
-          timeoutSeconds: 3
-
-      # GCP Cloud Logging MCP Server
-      #   Port: 8083  |  SSE endpoint: http://localhost:8083/sse
-      - name: mcp-gcp
-        image: aigov-backend:latest
-        imagePullPolicy: IfNotPresent
-        command: ["npx"]
-        args: ["-y", "@swen128/cloud-logging-mcp", "--transport", "sse", "--port", "8083"]
-        ports:
-          - containerPort: 8083
-            name: mcp-gcp
-        volumeMounts:
-          - name: gcp-credentials
-            mountPath: /secrets/gcp
-            readOnly: true
-        env:
-          - name: GOOGLE_APPLICATION_CREDENTIALS
-            value: /secrets/gcp/gcp-key.json
-        resources:
-          requests:
-            cpu: 50m
-            memory: 64Mi
-          limits:
-            cpu: 200m
-            memory: 128Mi
-        readinessProbe:
-          httpGet:
-            path: /sse
-            port: 8083
-          initialDelaySeconds: 5
-          periodSeconds: 10
-          timeoutSeconds: 3
-      # -------------------------------------------------------------------
-      # MCP Server Credential Volumes
-      # -------------------------------------------------------------------
-      # These volumes are optional. Only needed when the corresponding
-      # LOG_ANALYZER_MCP_* feature flags are set to "true".
-      #
-      # Kubeconfig: mount your local ~/.kube/config for K8s MCP server access.
-      #   kubectl create secret generic kubeconfig --from-file=config=$HOME/.kube/config -n aigov
-      #
-      # AWS credentials: mount ~/.aws/credentials for CloudWatch MCP server access.
-      #   kubectl create secret generic aws-credentials --from-file=credentials=$HOME/.aws/credentials -n aigov
-      #
-      # GCP credentials: mount your GCP service account key.
-      #   kubectl create secret generic gcp-credentials --from-file=gcp-key.json=./gcp-key.json -n aigov
-      #
-      # SSO private key: mount the RSA key for JWT signing with RS256.
-      #   ./scripts/generate-sso-keys.sh  (creates both sso-private-key and sso-public-key secrets)
       volumes:
-        - name: kubeconfig
-          secret:
-            secretName: kubeconfig
-            optional: true
-            items:
-              - key: config
-                path: config
-        - name: aws-credentials
-          secret:
-            secretName: aws-credentials
-            optional: true
-            items:
-              - key: credentials
-                path: credentials
-        - name: gcp-credentials
-          secret:
-            secretName: gcp-credentials
-            optional: true
-            items:
-              - key: gcp-key.json
-                path: gcp-key.json
         - name: sso-private-key
           secret:
             secretName: sso-private-key
@@ -373,23 +162,3 @@ spec:
             items:
               - key: sso_private.pem
                 path: sso_private.pem
-      # Allow the backend to reach Docker registry for pulling runner images
-      # if using a private registry, add imagePullSecrets here
-
----
-# RoleBinding: allow backend SA to create Jobs in codewhale-runner
-apiVersion: rbac.authorization.k8s.io/v1
-kind: RoleBinding
-metadata:
-  name: backend-sandbox-access
-  namespace: codewhale-runner
-  labels:
-    app.kubernetes.io/part-of: aigov
-subjects:
-  - kind: ServiceAccount
-    name: backend-sa
-    namespace: aigov
-roleRef:
-  kind: Role
-  name: codewhale-runner-role
-  apiGroup: rbac.authorization.k8s.io

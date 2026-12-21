@@ -120,19 +120,9 @@ cloudflared tunnel run aigov
 
 ### K8s deployment
 
-The tunnel can run as a pod in your cluster:
-
-```bash
-# Get token
-cloudflared tunnel token aigov
-
-# Create secret
-kubectl -n aigov create secret generic cloudflare-tunnel \
-  --from-literal=token=<tunnel-token>
-
-# Deploy
-kubectl apply -f k8s/cloudflared.yaml
-```
+> The in-cluster `k8s/cloudflared.yaml` manifest was removed in cleanup (it was
+> not wired into Skaffold). Use the **Local machine** `cloudflared` CLI above, or
+> re-add a manifest if you want the tunnel to run as a pod.
 
 ### Nginx / reverse proxy alternative
 

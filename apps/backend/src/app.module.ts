@@ -7,12 +7,15 @@ import { AuthModule } from './modules/auth/auth.module';
 import { OrganizationsModule } from './modules/organizations/organizations.module';
 import { RepositoriesModule } from './modules/repositories/repositories.module';
 import { AuditsModule } from './modules/audits/audits.module';
+import { ExperimentsModule } from './modules/experiments/experiments.module';
 import { DecompositionModule } from './modules/decomposition/decomposition.module';
 import { StandardsModule } from './modules/standards/standards.module';
 import { WebhooksModule } from './modules/webhooks/webhooks.module';
 import { ReviewsModule } from './modules/reviews/reviews.module';
-import { LogAnalyzerModule } from './modules/log-analyzer/log-analyzer.module';
 import { SsoModule } from './modules/sso/sso.module';
+import { MetricsModule } from './modules/metrics/metrics.module';
+import { AgentStructuresModule } from './modules/agent-structures/agent-structures.module';
+import { SettingsModule } from './modules/settings/settings.module';
 import { HealthController } from './modules/health.controller';
 
 @Module({
@@ -41,12 +44,15 @@ import { HealthController } from './modules/health.controller';
     OrganizationsModule,
     RepositoriesModule,
     AuditsModule,
+    ExperimentsModule,
     DecompositionModule,
     StandardsModule,
     WebhooksModule,
     ReviewsModule,
-    LogAnalyzerModule,
     SsoModule,
+    MetricsModule,
+    AgentStructuresModule,
+    SettingsModule,
   ],
   controllers: [HealthController],
 })
